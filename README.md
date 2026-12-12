@@ -8,9 +8,15 @@ input, animation and a GPU-independent `ui.scene.Scene`. The smaller
 Use a single input owner per viewport. Both interfaces are pure Ferron
 and depend only on the `draw` package.
 
-## Run
+## Examples
 
-Use Ferron and Anvil 0.11.0-alpha.5. Both examples run without a display.
+- [Headless widgets](examples/headless/src/main.fer) demonstrate text input, keyboard focus and button events.
+- [Components](examples/components/src/main.fer) measures layout and painting for large views and animated controls.
+- [UI Showcase](https://github.com/ferrebar/studio) is a Linux demo with a music player, dockable panels and live theme controls.
+
+### Run the headless examples
+
+Use Ferron and Anvil 0.11.0-alpha.5. The two examples in this repository run without a display.
 
 ```sh
 anvil fmt --check
