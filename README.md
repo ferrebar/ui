@@ -1,10 +1,12 @@
 # Ferrebar UI
 
+[ferrebar/ui](https://pkg.ferron-lang.dev/@ferrebar/ui) · `anvil add ferrebar/ui`
+
 Use `ui.view` for a component tree with typed messages, scaled layout,
 input, animation and a GPU-independent `ui.scene.Scene`. The smaller
 [`Ui` API](#immediate-widgets-and-drawlist) records ordinary `DrawList` quads.
 Use a single input owner per viewport. Both interfaces are pure Ferron
-and depend only on the sibling `../draw` package.
+and depend only on the `draw` package.
 
 ## Run
 
@@ -188,8 +190,7 @@ Additional subtrees are removed immediately.
 The [example](examples/headless/src/main.fer) declares a label, an editable
 name and a Save button. It sends a text event, moves focus to Save and
 activates it. A fake typeface emits a rectangle per line. The result is
-seven quads in four batches. The starter's station panel uses the same
-interface with an actual glyph atlas.
+seven quads in four batches.
 
 ### Frame contract
 
