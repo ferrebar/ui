@@ -29,7 +29,10 @@ interface with an actual glyph atlas.
 1. Create one `Ui` per independent input surface. Keep it between frames.
    Call `begin(width, height)` to replace declarations and reset the clip.
    Each interactive widget or scroll view needs a unique positive integer
-   ID. Keep that ID stable through reorderings.
+   ID. Keep that ID stable through reorderings. If a control is omitted
+   or fully clipped for a frame, its keyboard focus and pointer capture
+   expire. Restoring it cannot trigger a stale click. Call `focus(id)`
+   to request focus before declaring a newly opened modal.
 2. Declare panels, labels, buttons and fields in paint order. Use the same
    framebuffer pixels for geometry and pointer events. The topmost
    interactive widget wins. Panels and labels are decorative.
@@ -48,7 +51,8 @@ interface with an actual glyph atlas.
    actual texture, font and glyph shaping.
 6. Use `blur()` when a surface loses focus. Call `forget(id)` when retiring
    persistent state, reusing an ID for a different field, or replacing its
-   typeface with different metrics at the same size.
+   typeface with different metrics at the same size. Forgetting an ID
+   removes its current declaration as well as its retained state.
 
 ## Layout and clipping
 
@@ -69,13 +73,16 @@ ui.pop_clip()
 
 Both hit testing and rendering honor nested clips. Positive wheel deltas
 advance the content offset. Inner views pass excess wheel events to their
-parent when already at the corresponding end.
+parent when already at the corresponding end. An overlapping sibling
+never receives the event through the viewport above it.
 
 ## Text editing scope
 
 Single-line fields support navigation by extended grapheme cluster,
 selection by Shift or pointer drag, Select All, Backspace and Delete.
-The insertion limit counts graphemes. The caller supplies an initial
+The insertion limit counts graphemes after joining the new text to
+the surrounding value. A combining accent can still complete a character
+in a full field. The caller supplies an initial
 single-line value. Editing discards line breaks and control characters.
 The field scrolls horizontally to keep the caret visible. Pointer placement
 uses the positions measured during painting. The first paint after an edit

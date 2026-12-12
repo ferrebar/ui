@@ -37,7 +37,12 @@ type Item =
   | Label(text: String, size: Int, ink: Color, align: Align)
   | Button(text: String, style: Style)
   | Field(limit: Int, style: Style)
-  | Scroll(maximum: Int)
+  | Scroll(maximum: Int, parent: Int)
+
+struct Layer {
+  bounds: Area,
+  scroll: Int,
+}
 
 struct Node {
   id: Int,
@@ -49,10 +54,11 @@ struct Node {
 /// Interactive IDs are positive integers, stable across frames.
 pub struct Ui {
   nodes: List[Node],
-  clips: List[Area],
+  clips: List[Layer],
   fields: Map[Int, Editor],
   offsets: Map[Int, Int],
   focus: Int,
+  requested: Bool,
   capture: Int,
   px: Int,
   py: Int,
@@ -63,10 +69,11 @@ impl Ui {
   pub fn new() -> Ui {
     return Ui {
       nodes: [],
-      clips: [Area.new(0, 0, 0, 0)],
+      clips: [Layer { bounds: Area.new(0, 0, 0, 0), scroll: 0 }],
       fields: Map.new(),
       offsets: Map.new(),
       focus: 0,
+      requested: false,
       capture: 0,
       px: -1,
       py: -1
@@ -75,29 +82,68 @@ impl Ui {
 
   /// Clear the previous declarations and reset the clip to the current screen.
   pub fn begin(mut self, width: Int, height: Int) -> Unit {
+    // The previous declaration list is complete here, even if no input arrived.
+    if !self.requested && !self.interactive(self.focus) {
+      self.focus = 0
+    }
+    self.requested = false
+    if !self.interactive(self.capture) {
+      self.capture = 0
+    }
     self.nodes.clear()
     self.clips.truncate(1)
-    self.clips[0] = Area.new(0, 0, width, height)
+    self.clips[0] = Layer { bounds: Area.new(0, 0, width, height), scroll: 0 }
   }
 
   /// Cancel focus and pointer capture, e.g. when closing a modal.
   pub fn blur(mut self) -> Unit {
     self.focus = 0
+    self.requested = false
     self.capture = 0
   }
 
   /// Focus a widget or pass zero to release keyboard focus.
   pub fn focus(mut self, id: Int) -> Unit {
     self.focus = id
+    self.requested = id != 0 && !self.interactive(id)
+  }
+
+  fn interactive(self, id: Int) -> Bool {
+    if id == 0 {
+      return false
+    }
+    for node in self.nodes {
+      if node.id == id && node.clip.w > 0 && node.clip.h > 0 {
+        return match node.item {
+          Button(_, _) => true
+          Field(_, _) => true
+          _ => false
+        }
+      }
+    }
+    return false
   }
 
   /// The focused widget ID or zero.
   pub fn focused(self) -> Int {
-    return self.focus
+    return if self.interactive(self.focus) {
+      self.focus
+    } else {
+      0
+    }
   }
 
   /// Release retained state when a widget ID is retired.
   pub fn forget(mut self, id: Int) -> Unit {
+    if id <= 0 {
+      return
+    }
+    for i in 0..self.nodes.len() {
+      if self.nodes[i].id == id {
+        let _ = self.nodes.remove(i)
+        break
+      }
+    }
     let _ = self.offsets.remove(id)
     let _ = self.fields.remove(id)
     if self.focus == id {
@@ -109,7 +155,10 @@ impl Ui {
   }
 
   fn add(mut self, id: Int, rect: Area, item: Item) -> Unit {
-    let clip = self.clips[^1].intersect(rect)
+    if self.focus == id {
+      self.requested = false
+    }
+    let clip = self.clips[^1].bounds.intersect(rect)
     self.nodes.push(Node { id: id, rect: rect, clip: clip, item: item })
   }
 
@@ -145,15 +194,16 @@ impl Ui {
     let maximum = (height - rect.h).max(0)
     let offset = self.offsets.get(id).unwrap_or(0).min(maximum)
     self.offsets.insert(id, offset)
-    self.add(id, rect, Scroll(maximum))
-    self.push_clip(rect)
+    let parent = self.clips[^1]
+    self.add(id, rect, Scroll(maximum, parent.scroll))
+    self.clips.push(Layer { bounds: parent.bounds.intersect(rect), scroll: id })
     return Area.new(rect.x, rect.y - offset, rect.w, height)
   }
 
   /// Intersect rendering and input with a region.
   pub fn push_clip(mut self, rect: Area) -> Unit {
-    let child = self.clips[^1].intersect(rect)
-    self.clips.push(child)
+    let parent = self.clips[^1]
+    self.clips.push(Layer { bounds: parent.bounds.intersect(rect), scroll: parent.scroll })
   }
 
   /// End the innermost scroll or clip region.
@@ -165,16 +215,21 @@ impl Ui {
 
   /// Scroll the innermost viewport under the pointer by a signed number of pixels.
   pub fn wheel(mut self, x: Int, y: Int, delta: Int) -> Reply {
+    var target = 0
     for index in 0..self.nodes.len() {
       let node = self.nodes[self.nodes.len() - 1 - index]
-      if let Scroll(maximum) = node.item {
-        if node.clip.contains(x, y) {
+      if let Scroll(maximum, parent) = node.item {
+        if (target == 0 || target == node.id) && node.clip.contains(x, y) {
           let old = self.offsets.get(node.id).unwrap_or(0)
-          let offset = (old + delta).max(0).min(maximum)
+          let offset = old + delta.max(-old).min(maximum - old)
           if old != offset {
             self.offsets.insert(node.id, offset)
             return Handled
           }
+          if parent == 0 {
+            return Ignored
+          }
+          target = parent
         }
       }
     }
@@ -202,6 +257,7 @@ impl Ui {
     self.py = y
     let hit = self.hit(x, y)
     if event == Pointer.Down {
+      self.requested = false
       self.capture = hit
       self.focus = hit
     }
@@ -247,7 +303,7 @@ impl Ui {
       if node.clip.w <= 0 || node.clip.h <= 0 {
         continue
       }
-      if let Scroll(_) = node.item {
+      if let Scroll(_, _) = node.item {
         continue
       }
       if node.id != 0 {
@@ -402,7 +458,7 @@ impl Ui {
           paint_field(mut list, font, area, style, mut editor, focused)
           self.fields.insert(node.id, editor)
         }
-        Scroll(_) => {
+        Scroll(_, _) => {
         }
       }
       list.pop_clip()

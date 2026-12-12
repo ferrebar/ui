@@ -62,16 +62,22 @@ impl Editor {
 
   /// Insert committed input over the selected text, with no control characters.
   pub(pkg) fn insert(mut self, text: String, limit: Int) -> Unit {
+    let left = self.value[..self.cursor.min(self.anchor)]
+    let right = self.value[self.cursor.max(self.anchor)..]
     var clean = ""
     for grapheme in text.graphemes() {
       let code = grapheme.code_points()[0]
       if code >= 32u32 && (code < 127u32 || code > 159u32) && code != 8232u32 && code != 8233u32 {
-        clean = clean + grapheme
+        // A combining mark or joiner can extend a cluster in the existing text.
+        let candidate = clean + grapheme
+        if (left + candidate + right).len() > limit {
+          break
+        }
+        clean = candidate
       }
     }
-    let room = limit - self.value.len() + (self.anchor - self.cursor).abs()
-    if !clean.is_empty() && room > 0 {
-      self.replace(clean[..room.min(clean.len())])
+    if !clean.is_empty() {
+      self.replace(clean)
     }
   }
 

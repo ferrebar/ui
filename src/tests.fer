@@ -140,3 +140,241 @@ fn scrolling() -> Unit {
   ui.begin(80, 80)
   expect.equal(ui.scroll(10, view, 10).y, 10)
 }
+
+#[test("a removed button cannot resurrect a pending press or keyboard focus")]
+fn disappearing_button() -> Unit {
+  var ui = Ui.new()
+  let box = Area.new(0, 0, 30, 20)
+  ui.begin(80, 40)
+  ui.button(1, box, "old", STYLE)
+  expect.equal(ui.pointer(5, 5, Pointer.Down), Reply.Handled)
+  ui.begin(80, 40)
+  ui.button(2, box, "other", STYLE)
+  expect.equal(ui.focused(), 0)
+  expect.equal(ui.key(Key.Activate), Reply.Ignored)
+  ui.begin(80, 40)
+  ui.button(1, box, "new", STYLE)
+  expect.equal(ui.pointer(5, 5, Pointer.Up), Reply.Handled)
+  expect.equal(ui.key(Key.Activate), Reply.Ignored)
+}
+
+#[test("an empty clip cancels capture and focus even when no events arrive that frame")]
+fn invisible_button() -> Unit {
+  var ui = Ui.new()
+  let box = Area.new(0, 0, 30, 20)
+  ui.begin(80, 40)
+  ui.button(1, box, "place", STYLE)
+  expect.equal(ui.pointer(3, 3, Pointer.Down), Reply.Handled)
+  ui.begin(80, 40)
+  ui.push_clip(Area.new(30, 0, 30, 20))
+  ui.button(1, box, "place", STYLE)
+  ui.pop_clip()
+  ui.begin(80, 40)
+  ui.button(1, box, "place", STYLE)
+  expect.equal(ui.pointer(3, 3, Pointer.Up), Reply.Handled)
+  expect.equal(ui.focused(), 0)
+}
+
+#[
+  test("a modal may request focus before its first declaration, then blur cancels keyboard and pointer"),
+]
+fn modal_lifecycle() -> Unit {
+  var ui = Ui.new()
+  let box = Area.new(0, 0, 30, 20)
+  ui.focus(1)
+  ui.begin(80, 40)
+  ui.button(1, box, "save", STYLE)
+  expect.equal(ui.key(Key.Activate), Reply.Clicked(1))
+  expect.equal(ui.pointer(4, 4, Pointer.Down), Reply.Handled)
+  ui.blur()
+  expect.equal(ui.pointer(4, 4, Pointer.Up), Reply.Handled)
+  expect.equal(ui.key(Key.Activate), Reply.Ignored)
+  ui.focus(1)
+  expect.equal(ui.key(Key.Activate), Reply.Clicked(1))
+}
+
+#[test("forgetting a declared field removes its hit target and paint command immediately")]
+fn retire_field() -> Unit {
+  var ui = Ui.new()
+  let field = Area.new(0, 0, 100, 40)
+  ui.begin(100, 40)
+  ui.field(3, field, "old", 8, STYLE)
+  ui.focus(3)
+  ui.forget(3)
+  expect.equal(ui.key(Key.Next), Reply.Ignored)
+  expect.equal(ui.pointer(2, 2, Pointer.Down), Reply.Ignored)
+  var list = DrawList.new(100, 40)
+  ui.paint(mut list, Mono { advance: 8 })
+  expect.equal(list.quads().is_empty(), true)
+}
+
+#[test("an externally replaced value discards the previous selection and caret scroll")]
+fn external_state() -> Unit {
+  var ui = Ui.new()
+  let box = Area.new(0, 0, 45, 30)
+  ui.begin(80, 40)
+  ui.field(3, box, "abcdefgh", 20, STYLE)
+  ui.focus(3)
+  var list = DrawList.new(80, 40)
+  ui.paint(mut list, Mono { advance: 10 })
+  expect.equal(ui.key(Key.SelectAll), Reply.Handled)
+  ui.begin(80, 40)
+  ui.field(3, box, "Ю", 20, STYLE)
+  list.reset(80, 40)
+  ui.paint(mut list, Mono { advance: 10 })
+  expect.equal(list.quads()[^1].rect.x, 15.0f32)
+  expect.equal(ui.text("!"), Reply.Changed(3, "Ю!"))
+}
+
+#[test("combining text fits a full field if it extends the previous grapheme")]
+fn combining_limit() -> Unit {
+  var ui = Ui.new()
+  ui.begin(100, 30)
+  ui.field(1, Area.new(0, 0, 100, 30), "e", 1, STYLE)
+  ui.focus(1)
+  expect.equal(ui.text("\u{301}x"), Reply.Changed(1, "e\u{301}"))
+  expect.equal(ui.text("x"), Reply.Handled)
+  expect.equal(ui.key(Key.Backspace), Reply.Changed(1, ""))
+  expect.equal(ui.text("👩"), Reply.Changed(1, "👩"))
+  expect.equal(ui.text("\u{200d}🚀"), Reply.Changed(1, "👩‍🚀"))
+  expect.equal(ui.key(Key.Backspace), Reply.Changed(1, ""))
+}
+
+#[test("control-only input preserves selection and paste truncates at complete graphemes")]
+fn single_line_paste() -> Unit {
+  var ui = Ui.new()
+  ui.begin(100, 30)
+  ui.field(1, Area.new(0, 0, 100, 30), "ab", 2, STYLE)
+  ui.focus(1)
+  expect.equal(ui.key(Key.SelectAll), Reply.Handled)
+  expect.equal(ui.text("\t\r\n\u{85}\u{2028}\u{2029}"), Reply.Handled)
+  expect.equal(ui.text("🇯🇵A\u{308}B"), Reply.Changed(1, "🇯🇵A\u{308}"))
+  expect.equal(ui.key(Key.Left(true)), Reply.Handled)
+  expect.equal(ui.text("Ж"), Reply.Changed(1, "🇯🇵Ж"))
+}
+
+fn nested(ui: mut Ui) -> Tuple[Int, Int] {
+  ui.begin(100, 100)
+  let outer = ui.scroll(10, Area.new(0, 0, 50, 50), 90)
+  ui.push_clip(outer)
+  let inner = ui.scroll(20, Area.new(0, outer.y + 30, 50, 40), 50)
+  ui.pop_clip()
+  ui.pop_clip()
+  ui.pop_clip()
+  return (-outer.y, outer.y + 30 - inner.y)
+}
+
+#[test("nested wheel events prefer the child, obey parent clipping and bubble at the boundary")]
+fn nested_wheel() -> Unit {
+  var ui = Ui.new()
+  expect.equal(nested(mut ui), (0, 0))
+  expect.equal(ui.wheel(2, 51, 12), Reply.Ignored)
+  expect.equal(ui.wheel(2, 31, 14), Reply.Handled)
+  expect.equal(nested(mut ui), (0, 10))
+  expect.equal(ui.wheel(2, 31, 6), Reply.Handled)
+  expect.equal(nested(mut ui), (6, 10))
+  expect.equal(ui.wheel(2, 31, -12), Reply.Handled)
+  expect.equal(nested(mut ui), (6, 0))
+  expect.equal(ui.wheel(2, 31, -12), Reply.Handled)
+  expect.equal(nested(mut ui), (0, 0))
+  expect.equal(ui.wheel(2, 31, -1), Reply.Ignored)
+}
+
+#[test("reaching the boundary never scrolls an unrelated overlapping sibling")]
+fn adjacent_wheel() -> Unit {
+  var ui = Ui.new()
+  let box = Area.new(0, 0, 50, 50)
+  ui.begin(100, 100)
+  let _ = ui.scroll(1, box, 100)
+  ui.pop_clip()
+  let _ = ui.scroll(2, box, 55)
+  ui.pop_clip()
+  expect.equal(ui.wheel(1, 1, 10), Reply.Handled)
+  expect.equal(ui.wheel(1, 1, 10), Reply.Ignored)
+  ui.begin(100, 100)
+  expect.equal(ui.scroll(1, box, 100).y, 0)
+}
+
+#[test("a viewport consumes extreme wheel deltas without overflow and forget resets its position")]
+fn scroll_extremes() -> Unit {
+  var ui = Ui.new()
+  let box = Area.new(0, 0, 40, 40)
+  ui.begin(100, 100)
+  let _ = ui.scroll(5, box, 150)
+  ui.pop_clip()
+  expect.equal(ui.wheel(5, 5, 1), Reply.Handled)
+  expect.equal(ui.wheel(5, 5, 9_223_372_036_854_775_807), Reply.Handled)
+  ui.begin(100, 100)
+  expect.equal(ui.scroll(5, box, 150).y, -110)
+  ui.pop_clip()
+  expect.equal(ui.wheel(5, 5, -9_223_372_036_854_775_807 - 1), Reply.Handled)
+  expect.equal(ui.wheel(5, 5, 0), Reply.Ignored)
+  expect.equal(ui.wheel(5, 5, 10), Reply.Handled)
+  ui.forget(5)
+  expect.equal(ui.scroll(5, box, 150).y, 0)
+}
+
+#[test("weighted layout conserves available pixels through caps, gaps and odd sizes")]
+fn mixed_growth() -> Unit {
+  let tracks = [Track.bounded(2, 4, 24), Track.grow(3), Track.bounded(3, 3, 6)]
+  for size in 11..157 {
+    let cells = Area.new(10, 20, size, 24).row(tracks, 2, Align.Start)
+    expect.equal(cells[0].w >= 4 && cells[0].w <= 24, true)
+    expect.equal(cells[1].w >= 0, true)
+    expect.equal(cells[2].w >= 3 && cells[2].w <= 6, true)
+    expect.equal(cells[0].x + cells[0].w + 2, cells[1].x)
+    expect.equal(cells[1].x + cells[1].w + 2, cells[2].x)
+    expect.equal(cells[2].x + cells[2].w, size + 10)
+  }
+  let box = Area.new(0, 0, 200, 90)
+  expect.equal(box.column([], 50, Align.Center).is_empty(), true)
+  let caps = box.row([Track.bounded(1, 1, 50), Track.bounded(1, 1, 40)], 10, Align.End)
+  expect.equal(caps, [Area.new(100, 0, 50, 90), Area.new(160, 0, 40, 90)])
+}
+
+#[test("reordered fields keep independent selections and paste into the focused ID")]
+fn retained_id() -> Unit {
+  var ui = Ui.new()
+  let first = Area.new(0, 0, 100, 20)
+  let second = Area.new(0, 20, 100, 20)
+  ui.begin(100, 40)
+  ui.field(7, first, "ABC", 5, STYLE)
+  ui.field(8, second, "DEF", 5, STYLE)
+  ui.focus(7)
+  expect.equal(ui.key(Key.Left(true)), Reply.Handled)
+  ui.focus(8)
+  expect.equal(ui.key(Key.Home(false)), Reply.Handled)
+  ui.begin(100, 40)
+  ui.field(8, first, "DEF", 5, STYLE)
+  ui.field(7, second, "ABC", 5, STYLE)
+  expect.equal(ui.text("1"), Reply.Changed(8, "1DEF"))
+  expect.equal(ui.key(Key.Next), Reply.Handled)
+  expect.equal(ui.text("2"), Reply.Changed(7, "AB2"))
+  expect.equal(ui.key(Key.End(false)), Reply.Handled)
+  expect.equal(ui.key(Key.Delete), Reply.Handled)
+}
+
+#[
+  test("painting with an outer clip restores the caller's clip and leaves the text scissor intersected"),
+]
+fn caller_clip() -> Unit {
+  var ui = Ui.new()
+  ui.begin(50, 50)
+  ui.push_clip(Area.new(12, 3, 30, 40))
+  ui.label(Area.new(10, 5, 40, 20), "ABC", 12, WHITE, Align.End)
+  ui.pop_clip()
+  var list = DrawList.new(50, 50)
+  list.push_clip(Area.new(14, 0, 22, 48).rect())
+  ui.paint(mut list, Mono { advance: 10 })
+  list.fill(Area.new(0, 0, 50, 50).rect(), BLACK)
+  list.pop_clip()
+  let batches = list.batches()
+  expect.equal(batches.len(), 2)
+  expect.equal(batches[0].clip.x, 14)
+  expect.equal(batches[0].clip.y, 5)
+  expect.equal(batches[0].clip.w, 22)
+  expect.equal(batches[0].clip.h, 20)
+  expect.equal(batches[1].clip.y, 0)
+  expect.equal(batches[1].clip.h, 48)
+  expect.equal(list.quads()[0].rect.x, 20.0f32)
+}
