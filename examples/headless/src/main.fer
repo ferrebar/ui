@@ -1,0 +1,45 @@
+use std.env.Env
+use draw.{Color, DrawList}
+use ui.{Reply, Style, Typeface, Ui}
+use ui.edit.Key
+use ui.layout.{Align, Area, Track}
+
+// Stand in for the glyph renderer with the ink bounds of each run.
+struct Metrics {
+  advance: Int,
+}
+
+impl Typeface for Metrics {
+  fn width(self, text: String, size: Int) -> Int {
+    return text.len() * self.advance
+  }
+
+  fn text(self, list: mut DrawList, text: String, x: Int, baseline: Int, size: Int, color: Color) -> Unit {
+    list.fill(Area.new(x, baseline - size, self.width(text, size), size).rect(), color)
+  }
+}
+
+fn main(env: Env) -> Unit {
+  let paper = Color.rgba(0.1f32, 0.2f32, 0.3f32, 1.0f32)
+  let ink = Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+  let mint = Color.rgba(0.1f32, 0.9f32, 0.7f32, 1.0f32)
+  let style = Style { surface: paper, hover: mint, pressed: ink, ink: ink, accent: mint, size: 18 }
+  var list = DrawList.new(480, 220)
+  var ui = Ui.new()
+  ui.begin(480, 220)
+  let rows = Area.new(20, 20, 440, 180).column([Track.fixed(30), Track.grow(1), Track.fixed(44)], 16, Align.Start)
+  ui.label(rows[0], "Station", 20, ink, Align.Start)
+  ui.field(1, rows[1], "Relay", 16, style)
+  ui.button(2, rows[2], "Save", style)
+  ui.focus(1)
+  let reply = ui.text(" 7")
+  if let Reply.Changed(_, value) = reply {
+    env.console.print("Edited {value}")
+  }
+  let _ = ui.key(Key.Next)
+  if let Reply.Clicked(id) = ui.key(Key.Activate) {
+    env.console.print("Activated button {id}")
+  }
+  ui.paint(mut list, Metrics { advance: 9 })
+  env.console.print("{list.quads().len()} quads in {list.batches().len()} batches")
+}

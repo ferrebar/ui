@@ -1,0 +1,142 @@
+use draw.{Color, DrawList, Rect}
+use pkg.{Pointer, Reply, Style, Typeface, Ui}
+use pkg.edit.Key
+use pkg.layout.{Align, Area, Track, View}
+
+const WHITE: Color = Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+const BLACK: Color = Color.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+const STYLE: Style = Style { surface: BLACK, hover: WHITE, pressed: BLACK, ink: WHITE, accent: WHITE, size: 10 }
+
+// A single rectangle representing the ink of a line makes positions testable.
+struct Mono {
+  advance: Int,
+}
+
+impl Typeface for Mono {
+  fn width(self, text: String, size: Int) -> Int {
+    return self.advance * text.len()
+  }
+
+  fn text(self, list: mut DrawList, text: String, x: Int, baseline: Int, size: Int, color: Color) -> Unit {
+    list.fill(Area.new(x, baseline - size, self.width(text, size), size).rect(), color)
+  }
+}
+
+#[test("tracks reserve padding, gaps and fitted lengths, then share surplus up to bounds")]
+fn flexible_tracks() -> Unit {
+  let bounds = Area.new(2, 3, 120, 100).inset(5, 10)
+  let rows = bounds.column([Track.fixed(10), Track.fit(18, 5, 15)], 5, Align.Center)
+  expect.equal(rows, [Area.new(7, 38, 110, 10), Area.new(7, 53, 110, 15)])
+  let cols = rows[0].row([Track.grow(1), Track.bounded(2, 10, 20), Track.grow(2)], 3, Align.Start)
+  expect.equal(cols, [Area.new(7, 38, 28, 10), Area.new(38, 38, 20, 10), Area.new(61, 38, 56, 10)])
+  let narrow = Area.new(0, 0, 1, 10).row([Track.fixed(20), Track.grow(1)], 4, Align.End)
+  expect.equal(narrow[1].w, 0)
+}
+
+#[test("fractional scaling rounds shared edges once and letterboxes the canvas")]
+fn scaled_coordinates() -> Unit {
+  let view = View.fit(200, 125, 100, 100)
+  let a = view.area(Area.new(0, 0, 45, 100))
+  let b = view.area(Area.new(45, 0, 55, 100))
+  expect.equal(a.x + a.w, b.x)
+  expect.equal(a.contains(b.x, 1), false)
+  expect.equal(b.contains(b.x, 1), true)
+  expect.equal(view.pixels(20), 25)
+}
+
+#[test("capture survives redeclaration, release outside cancels, highest drawn button wins")]
+fn pointer_capture() -> Unit {
+  var ui = Ui.new()
+  let box = Area.new(0, 0, 30, 30)
+  ui.begin(100, 100)
+  ui.button(1, box, "a", STYLE)
+  ui.button(2, box, "b", STYLE)
+  expect.equal(ui.pointer(2, 2, Pointer.Down), Reply.Handled)
+  ui.begin(100, 100)
+  ui.button(2, box, "b", STYLE)
+  expect.equal(ui.pointer(2, 2, Pointer.Up), Reply.Clicked(2))
+  expect.equal(ui.pointer(2, 2, Pointer.Up), Reply.Handled)
+  expect.equal(ui.pointer(3, 3, Pointer.Down), Reply.Handled)
+  expect.equal(ui.pointer(35, 35, Pointer.Up), Reply.Handled)
+  expect.equal(ui.pointer(35, 35, Pointer.Down), Reply.Ignored)
+  expect.equal(ui.focused(), 0)
+}
+
+#[test("visible controls form a wrapping focus ring in declaration order")]
+fn keyboard() -> Unit {
+  var ui = Ui.new()
+  ui.begin(100, 50)
+  ui.button(2, Area.new(0, 0, 30, 20), "save", STYLE)
+  ui.button(3, Area.new(0, 50, 30, 20), "hidden", STYLE)
+  ui.button(4, Area.new(40, 0, 30, 20), "load", STYLE)
+  expect.equal(ui.key(Key.Previous), Reply.Handled)
+  expect.equal(ui.key(Key.Activate), Reply.Clicked(4))
+  expect.equal(ui.key(Key.Next), Reply.Handled)
+  expect.equal(ui.key(Key.Activate), Reply.Clicked(2))
+  ui.blur()
+  expect.equal(ui.key(Key.Activate), Reply.Ignored)
+}
+
+#[test("editing respects grapheme boundaries, selections, input limits and retained cursors")]
+fn editing() -> Unit {
+  var ui = Ui.new()
+  let field = Area.new(10, 10, 80, 20)
+  ui.begin(100, 50)
+  ui.field(1, field, "a👨‍👩‍👧b", 4, STYLE)
+  expect.equal(ui.text("ignored"), Reply.Ignored)
+  ui.focus(1)
+  expect.equal(ui.key(Key.Left(false)), Reply.Handled)
+  expect.equal(ui.key(Key.Backspace), Reply.Changed(1, "ab"))
+  ui.begin(100, 50)
+  ui.field(1, field, "ab", 4, STYLE)
+  expect.equal(ui.text("Я\nж!"), Reply.Changed(1, "aЯжb"))
+  expect.equal(ui.key(Key.Home(true)), Reply.Handled)
+  expect.equal(ui.text("Ж"), Reply.Changed(1, "Жb"))
+  expect.equal(ui.key(Key.Delete), Reply.Changed(1, "Ж"))
+  expect.equal(ui.key(Key.SelectAll), Reply.Handled)
+  expect.equal(ui.text("home"), Reply.Changed(1, "home"))
+  ui.forget(1)
+  expect.equal(ui.focused(), 0)
+}
+
+#[test("drag selection uses measured glyph positions and the field applies horizontal clipping")]
+fn cursor_selection() -> Unit {
+  var ui = Ui.new()
+  ui.begin(100, 50)
+  ui.field(11, Area.new(10, 10, 38, 20), "abcd", 12, STYLE)
+  ui.focus(11)
+  var list = DrawList.new(100, 50)
+  ui.paint(mut list, Mono { advance: 10 })
+  let clip = list.batches()[^1].clip
+  expect.equal(clip.x, 15)
+  expect.equal(clip.w, 28)
+  expect.equal(ui.pointer(21, 18, Pointer.Down), Reply.Handled)
+  expect.equal(ui.pointer(41, 18, Pointer.Move), Reply.Handled)
+  expect.equal(ui.pointer(41, 18, Pointer.Up), Reply.Handled)
+  expect.equal(ui.text("Z"), Reply.Changed(11, "abZ"))
+}
+
+#[test("scroll clips drawing and hit tests and clamps offset after content shrinks")]
+fn scrolling() -> Unit {
+  var ui = Ui.new()
+  let view = Area.new(10, 10, 40, 20)
+  ui.begin(80, 80)
+  let first = ui.scroll(10, view, 60)
+  ui.button(1, first, "a", STYLE)
+  ui.pop_clip()
+  expect.equal(ui.pointer(12, 30, Pointer.Down), Reply.Ignored)
+  expect.equal(ui.wheel(12, 12, 55), Reply.Handled)
+  ui.begin(80, 80)
+  let content = ui.scroll(10, view, 60)
+  expect.equal(content.y, -30)
+  ui.panel(content, BLACK)
+  ui.pop_clip()
+  ui.label(Area.new(0, 30, 80, 20), "AB", 10, WHITE, Align.Center)
+  var list = DrawList.new(80, 80)
+  ui.paint(mut list, Mono { advance: 10 })
+  expect.equal(list.quads().len(), 2)
+  expect.equal(list.batches()[0].clip.h, 20)
+  expect.equal(list.quads()[1].rect, Rect.new(30.0f32, 33.0f32, 20.0f32, 10.0f32))
+  ui.begin(80, 80)
+  expect.equal(ui.scroll(10, view, 10).y, 10)
+}

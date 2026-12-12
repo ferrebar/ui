@@ -1,0 +1,8 @@
+[package]
+name = "headless"
+version = "0.1.0"
+ferron = ">=0.11.0-alpha.5"
+
+[dependencies]
+ui = { path = "../.." }
+draw = { path = "../../../draw" }

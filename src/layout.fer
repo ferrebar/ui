@@ -1,0 +1,206 @@
+// Integer rectangles are shared by layout, hit testing and drawing.
+use draw.Rect
+
+/// Half-open rectangle in top-left coordinates.
+#[derive(Eq)]
+pub struct Area {
+  pub x: Int,
+  pub y: Int,
+  pub w: Int,
+  pub h: Int,
+}
+
+impl Area {
+  /// Negative sizes collapse to zero.
+  pub fn new(x: Int, y: Int, w: Int, h: Int) -> Area {
+    return Area { x: x, y: y, w: w.max(0), h: h.max(0) }
+  }
+
+  /// Exclude the right and bottom edge so adjacent siblings never both hit.
+  pub fn contains(self, x: Int, y: Int) -> Bool {
+    return x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+  }
+
+  /// Clip to common bounds.
+  pub fn intersect(self, other: Area) -> Area {
+    let x = self.x.max(other.x)
+    let y = self.y.max(other.y)
+    return Area.new(
+      x,
+      y,
+      (self.x + self.w).min(other.x + other.w) - x,
+      (self.y + self.h).min(other.y + other.h) - y
+    )
+  }
+
+  /// Pad symmetrically on both axes.
+  pub fn inset(self, x: Int, y: Int) -> Area {
+    return Area.new(self.x + x, self.y + y, self.w - 2 * x, self.h - 2 * y)
+  }
+
+  /// Move without resizing.
+  pub fn offset(self, dx: Int, dy: Int) -> Area {
+    return Area.new(self.x + dx, self.y + dy, self.w, self.h)
+  }
+
+  /// Convert to a draw rectangle.
+  pub fn rect(self) -> Rect {
+    return Rect.new(
+      self.x.to_f64().to_f32(),
+      self.y.to_f64().to_f32(),
+      self.w.to_f64().to_f32(),
+      self.h.to_f64().to_f32()
+    )
+  }
+
+  /// Split horizontally. Children fill the available height.
+  pub fn row(self, tracks: List[Track], gap: Int, align: Align) -> List[Area] {
+    return split(self, tracks, gap, align, true)
+  }
+
+  /// Split vertically. Children fill the available width.
+  pub fn column(self, tracks: List[Track], gap: Int, align: Align) -> List[Area] {
+    return split(self, tracks, gap, align, false)
+  }
+}
+
+/// Placement of a run that leaves free space.
+pub type Align = | Start | Center | End
+
+/// Offset to align a child inside its parent.
+pub fn aligned(available: Int, used: Int, align: Align) -> Int {
+  let free = (available - used).max(0)
+  return match align {
+    Start => 0
+    Center => free / 2
+    End => free
+  }
+}
+
+/// A measured base size and a weight for the remaining space.
+pub struct Track {
+  base: Int,
+  weight: Int,
+  limit: Int,
+}
+
+impl Track {
+  /// Reserve a fixed number of pixels.
+  pub fn fixed(length: Int) -> Track {
+    return Track { base: length.max(0), weight: 0, limit: length.max(0) }
+  }
+
+  /// Fit measured content within the supplied bounds.
+  pub fn fit(measured: Int, minimum: Int, maximum: Int) -> Track {
+    let low = minimum.max(0)
+    return Track.fixed(measured.max(low).min(maximum.max(low)))
+  }
+
+  /// Take a weighted share of spare space.
+  pub fn grow(weight: Int) -> Track {
+    return Track { base: 0, weight: weight.max(1), limit: -1 }
+  }
+
+  /// Reserve a minimum and grow up to a maximum.
+  pub fn bounded(weight: Int, minimum: Int, maximum: Int) -> Track {
+    let low = minimum.max(0)
+    return Track { base: low, weight: weight.max(1), limit: maximum.max(low) }
+  }
+}
+
+fn split(area: Area, tracks: List[Track], gap: Int, align: Align, horizontal: Bool) -> List[Area] {
+  let size = if horizontal {
+    area.w
+  } else {
+    area.h
+  }
+  let spacing = gap.max(0)
+  var free = size - (tracks.len() - 1).max(0) * spacing
+  var lengths: List[Int] = []
+  for track in tracks {
+    lengths.push(track.base)
+    free -= track.base
+  }
+  // When a child reaches its maximum, redistribute its surplus to its siblings.
+  while free > 0 {
+    var weight = 0
+    for i in 0..tracks.len() {
+      if tracks[i].limit < 0 || lengths[i] < tracks[i].limit {
+        weight += tracks[i].weight
+      }
+    }
+    if weight == 0 {
+      break
+    }
+    // Freeze capped children before assigning shares to earlier siblings.
+    var capped = false
+    for i in 0..tracks.len() {
+      let track = tracks[i]
+      let capacity = track.limit - lengths[i]
+      if capacity > 0 && capacity <= free * track.weight / weight {
+        lengths[i] += capacity
+        free -= capacity
+        capped = true
+      }
+    }
+    if capped {
+      continue
+    }
+    for i in 0..tracks.len() {
+      let track = tracks[i]
+      if track.weight > 0 && (track.limit < 0 || lengths[i] < track.limit) {
+        var share = free * track.weight / weight
+        if track.limit >= 0 {
+          share = share.min(track.limit - lengths[i])
+        }
+        lengths[i] += share
+        free -= share
+        weight -= track.weight
+      }
+    }
+  }
+  var cursor = aligned(size, size - free, align)
+  var result: List[Area] = []
+  for length in lengths {
+    if horizontal {
+      result.push(Area.new(area.x + cursor, area.y, length, area.h))
+    } else {
+      result.push(Area.new(area.x, area.y + cursor, area.w, length))
+    }
+    cursor += length + spacing
+  }
+  return result
+}
+
+/// A centered, aspect-preserving mapping from a logical canvas to a framebuffer.
+pub struct View {
+  factor: f64,
+  dx: f64,
+  dy: f64,
+}
+
+impl View {
+  /// Fit a design canvas into a framebuffer of the given size.
+  pub fn fit(width: Int, height: Int, design_w: Int, design_h: Int) -> View {
+    let factor = (width.max(0).to_f64() / design_w.max(1).to_f64()).min(height.max(0).to_f64() / design_h.max(1).to_f64())
+    return View {
+      factor: factor,
+      dx: (width.to_f64() - design_w.to_f64() * factor) / 2.0,
+      dy: (height.to_f64() - design_h.to_f64() * factor) / 2.0
+    }
+  }
+
+  /// Scale a length such as a font size.
+  pub fn pixels(self, length: Int) -> Int {
+    return (length.to_f64() * self.factor).round().try_to_int().unwrap_or(0)
+  }
+
+  /// Round edges instead of sizes so adjacent areas still share an edge.
+  pub fn area(self, rect: Area) -> Area {
+    let x = (self.dx + rect.x.to_f64() * self.factor).round().try_to_int().unwrap_or(0)
+    let y = (self.dy + rect.y.to_f64() * self.factor).round().try_to_int().unwrap_or(0)
+    let right = (self.dx + (rect.x + rect.w).to_f64() * self.factor).round().try_to_int().unwrap_or(0)
+    let bottom = (self.dy + (rect.y + rect.h).to_f64() * self.factor).round().try_to_int().unwrap_or(0)
+    return Area.new(x, y, right - x, bottom - y)
+  }
+}

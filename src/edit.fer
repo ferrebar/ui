@@ -1,0 +1,120 @@
+/// Logical UI keys. A true extend argument selects while moving the cursor.
+#[derive(Eq)]
+pub type Key =
+  | Next
+  | Previous
+  | Activate
+  | Left(extend: Bool)
+  | Right(extend: Bool)
+  | Home(extend: Bool)
+  | End(extend: Bool)
+  | SelectAll
+  | Backspace
+  | Delete
+
+/// Retained selection and scroll for a single line of text.
+pub(pkg) struct Editor {
+  pub(pkg) value: String,
+  pub(pkg) cursor: Int,
+  pub(pkg) anchor: Int,
+  pub(pkg) offset: Int,
+  pub(pkg) stops: List[Int],
+  pub(pkg) measured_size: Int,
+}
+
+impl Editor {
+  /// Initially place the caret at the end.
+  pub(pkg) fn new(value: String) -> Editor {
+    return Editor {
+      value: value,
+      cursor: value.len(),
+      anchor: value.len(),
+      offset: 0,
+      stops: [],
+      measured_size: 0
+    }
+  }
+
+  /// Move to the nearest measured grapheme boundary.
+  pub(pkg) fn point(mut self, x: Int, extend: Bool) -> Unit {
+    var at = 0
+    while at + 1 < self.stops.len() && (x + self.offset) * 2 >= self.stops[at] + self.stops[at + 1] {
+      at += 1
+    }
+    if !self.stops.is_empty() {
+      self.seek(at, extend)
+    }
+  }
+
+  fn seek(mut self, at: Int, extend: Bool) -> Unit {
+    self.cursor = at.max(0).min(self.value.len())
+    if !extend {
+      self.anchor = self.cursor
+    }
+  }
+
+  fn replace(mut self, text: String) -> Unit {
+    let before = self.value[..self.cursor.min(self.anchor)] + text
+    self.value = before + self.value[self.cursor.max(self.anchor)..]
+    self.stops.clear()
+    self.seek(before.len(), false)
+  }
+
+  /// Insert committed input over the selected text, with no control characters.
+  pub(pkg) fn insert(mut self, text: String, limit: Int) -> Unit {
+    var clean = ""
+    for grapheme in text.graphemes() {
+      let code = grapheme.code_points()[0]
+      if code >= 32u32 && (code < 127u32 || code > 159u32) && code != 8232u32 && code != 8233u32 {
+        clean = clean + grapheme
+      }
+    }
+    let room = limit - self.value.len() + (self.anchor - self.cursor).abs()
+    if !clean.is_empty() && room > 0 {
+      self.replace(clean[..room.min(clean.len())])
+    }
+  }
+
+  /// Handle a navigation or deletion key at grapheme boundaries.
+  pub(pkg) fn key(mut self, key: Key) -> Unit {
+    let selected = self.cursor != self.anchor
+    match key {
+      Left(extend) => self.seek(
+        if selected && !extend {
+          self.cursor.min(self.anchor)
+        } else {
+          self.cursor - 1
+        },
+        extend
+      )
+      Right(extend) => self.seek(
+        if selected && !extend {
+          self.cursor.max(self.anchor)
+        } else {
+          self.cursor + 1
+        },
+        extend
+      )
+      Home(extend) => self.seek(0, extend)
+      End(extend) => self.seek(self.value.len(), extend)
+      SelectAll => {
+        self.anchor = 0
+        self.cursor = self.value.len()
+      }
+      Backspace => {
+        if !selected {
+          self.seek(self.cursor - 1, true)
+        }
+        self.replace("")
+      }
+      Delete => {
+        if !selected {
+          self.seek(self.cursor + 1, true)
+        }
+        self.replace("")
+      }
+      _ => {
+      }
+    }
+  }
+}

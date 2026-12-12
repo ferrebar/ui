@@ -1,0 +1,411 @@
+// Declare widgets for the current frame, route ordered events, then paint.
+use std.collections.Map
+use draw.{Color, DrawList}
+use pkg.layout.{Align, Area, aligned}
+use pkg.edit.{Editor, Key}
+
+/// A renderer supplies consistent text measurement and drawing in framebuffer pixels.
+pub trait Typeface {
+  fn width(self, text: String, size: Int) -> Int
+  fn text(self, list: mut DrawList, text: String, x: Int, baseline: Int, size: Int, color: Color) -> Unit
+}
+
+/// Visuals for an interactive widget.
+pub struct Style {
+  pub surface: Color,
+  pub hover: Color,
+  pub pressed: Color,
+  pub ink: Color,
+  pub accent: Color,
+  pub size: Int,
+}
+
+/// Changes returned to the game. Only Ignored should propagate to gameplay.
+#[derive(Eq)]
+pub type Reply =
+  | Ignored
+  | Handled
+  | Clicked(id: Int)
+  | Changed(id: Int, text: String)
+
+/// Primary pointer transitions, with coordinates supplied in framebuffer pixels.
+#[derive(Eq)]
+pub type Pointer = | Move | Down | Up
+
+type Item =
+  | Panel(color: Color)
+  | Label(text: String, size: Int, ink: Color, align: Align)
+  | Button(text: String, style: Style)
+  | Field(limit: Int, style: Style)
+  | Scroll(maximum: Int)
+
+struct Node {
+  id: Int,
+  rect: Area,
+  clip: Area,
+  item: Item,
+}
+
+/// Interactive IDs are positive integers, stable across frames.
+pub struct Ui {
+  nodes: List[Node],
+  clips: List[Area],
+  fields: Map[Int, Editor],
+  offsets: Map[Int, Int],
+  focus: Int,
+  capture: Int,
+  px: Int,
+  py: Int,
+}
+
+impl Ui {
+  /// Create persistent input state.
+  pub fn new() -> Ui {
+    return Ui {
+      nodes: [],
+      clips: [Area.new(0, 0, 0, 0)],
+      fields: Map.new(),
+      offsets: Map.new(),
+      focus: 0,
+      capture: 0,
+      px: -1,
+      py: -1
+    }
+  }
+
+  /// Clear the previous declarations and reset the clip to the current screen.
+  pub fn begin(mut self, width: Int, height: Int) -> Unit {
+    self.nodes.clear()
+    self.clips.truncate(1)
+    self.clips[0] = Area.new(0, 0, width, height)
+  }
+
+  /// Cancel focus and pointer capture, e.g. when closing a modal.
+  pub fn blur(mut self) -> Unit {
+    self.focus = 0
+    self.capture = 0
+  }
+
+  /// Focus a widget or pass zero to release keyboard focus.
+  pub fn focus(mut self, id: Int) -> Unit {
+    self.focus = id
+  }
+
+  /// The focused widget ID or zero.
+  pub fn focused(self) -> Int {
+    return self.focus
+  }
+
+  /// Release retained state when a widget ID is retired.
+  pub fn forget(mut self, id: Int) -> Unit {
+    let _ = self.offsets.remove(id)
+    let _ = self.fields.remove(id)
+    if self.focus == id {
+      self.focus = 0
+    }
+    if self.capture == id {
+      self.capture = 0
+    }
+  }
+
+  fn add(mut self, id: Int, rect: Area, item: Item) -> Unit {
+    let clip = self.clips[^1].intersect(rect)
+    self.nodes.push(Node { id: id, rect: rect, clip: clip, item: item })
+  }
+
+  /// Add a decorative rectangle.
+  pub fn panel(mut self, rect: Area, color: Color) -> Unit {
+    self.add(0, rect, Panel(color))
+  }
+
+  /// Add a line of text clipped to its box.
+  pub fn label(mut self, rect: Area, text: String, size: Int, ink: Color, align: Align) -> Unit {
+    self.add(0, rect, Label(text, size, ink, align))
+  }
+
+  /// A button activates on release over the captured widget or on keyboard activation.
+  pub fn button(mut self, id: Int, rect: Area, text: String, style: Style) -> Unit {
+    self.add(id, rect, Button(text, style))
+  }
+
+  /// Declare a single-line field with a grapheme limit. Apply Changed to your model.
+  pub fn field(mut self, id: Int, rect: Area, text: String, limit: Int, style: Style) -> Unit {
+    let replace = match self.fields.get(id) {
+      Some(current) => current.value != text
+      None => true
+    }
+    if replace {
+      self.fields.insert(id, Editor.new(text))
+    }
+    self.add(id, rect, Field(limit.max(0), style))
+  }
+
+  /// Begin a clipped vertical viewport. Lay out children inside the returned content area.
+  pub fn scroll(mut self, id: Int, rect: Area, height: Int) -> Area {
+    let maximum = (height - rect.h).max(0)
+    let offset = self.offsets.get(id).unwrap_or(0).min(maximum)
+    self.offsets.insert(id, offset)
+    self.add(id, rect, Scroll(maximum))
+    self.push_clip(rect)
+    return Area.new(rect.x, rect.y - offset, rect.w, height)
+  }
+
+  /// Intersect rendering and input with a region.
+  pub fn push_clip(mut self, rect: Area) -> Unit {
+    let child = self.clips[^1].intersect(rect)
+    self.clips.push(child)
+  }
+
+  /// End the innermost scroll or clip region.
+  pub fn pop_clip(mut self) -> Unit {
+    if self.clips.len() > 1 {
+      let _ = self.clips.pop()
+    }
+  }
+
+  /// Scroll the innermost viewport under the pointer by a signed number of pixels.
+  pub fn wheel(mut self, x: Int, y: Int, delta: Int) -> Reply {
+    for index in 0..self.nodes.len() {
+      let node = self.nodes[self.nodes.len() - 1 - index]
+      if let Scroll(maximum) = node.item {
+        if node.clip.contains(x, y) {
+          let old = self.offsets.get(node.id).unwrap_or(0)
+          let offset = (old + delta).max(0).min(maximum)
+          if old != offset {
+            self.offsets.insert(node.id, offset)
+            return Handled
+          }
+        }
+      }
+    }
+    return Ignored
+  }
+
+  fn hit(self, x: Int, y: Int) -> Int {
+    for index in 0..self.nodes.len() {
+      let node = self.nodes[self.nodes.len() - 1 - index]
+      if node.clip.contains(x, y) {
+        match node.item {
+          Button(_, _) => return node.id
+          Field(_, _) => return node.id
+          _ => {
+          }
+        }
+      }
+    }
+    return 0
+  }
+
+  /// Capture a press until release. Dragging in a field extends its selection.
+  pub fn pointer(mut self, x: Int, y: Int, event: Pointer) -> Reply {
+    self.px = x
+    self.py = y
+    let hit = self.hit(x, y)
+    if event == Pointer.Down {
+      self.capture = hit
+      self.focus = hit
+    }
+    let held = self.capture
+    if event == Pointer.Up {
+      self.capture = 0
+    }
+    if held != 0 {
+      for node in self.nodes {
+        if node.id == held {
+          match node.item {
+            Button(_, _) => {
+              if event == Pointer.Up && hit == held {
+                return Clicked(held)
+              }
+            }
+            Field(_, style) => {
+              if event != Pointer.Up {
+                var editor = self.fields.get(held).expect_some("registered field")
+                editor.point(x - node.rect.x - style.size / 2, event == Pointer.Move)
+                self.fields.insert(held, editor)
+              }
+            }
+            _ => {
+            }
+          }
+          break
+        }
+      }
+      return Handled
+    }
+    return if hit == 0 {
+      Ignored
+    } else {
+      Handled
+    }
+  }
+
+  fn traverse(mut self, backwards: Bool) -> Reply {
+    var ids: List[Int] = []
+    var index = -1
+    for node in self.nodes {
+      if node.clip.w <= 0 || node.clip.h <= 0 {
+        continue
+      }
+      if let Scroll(_) = node.item {
+        continue
+      }
+      if node.id != 0 {
+        if node.id == self.focus {
+          index = ids.len()
+        }
+        ids.push(node.id)
+      }
+    }
+    if ids.is_empty() {
+      self.focus = 0
+      return Ignored
+    }
+    let n = ids.len()
+    self.focus = if backwards {
+      ids[(index.max(0) + n - 1) % n]
+    } else {
+      ids[(index + 1) % n]
+    }
+    return Handled
+  }
+
+  /// Route a navigation or editing key to the active widget.
+  pub fn key(mut self, key: Key) -> Reply {
+    if key == Key.Next || key == Key.Previous {
+      return self.traverse(key == Key.Previous)
+    }
+    return self.edit(Some(key), "")
+  }
+
+  /// Route committed text to the active field.
+  pub fn text(mut self, value: String) -> Reply {
+    return self.edit(None, value)
+  }
+
+  fn edit(mut self, key: Option[Key], text: String) -> Reply {
+    if self.focus == 0 {
+      return Ignored
+    }
+    for node in self.nodes {
+      if node.id != self.focus || node.clip.w == 0 || node.clip.h == 0 {
+        continue
+      }
+      match node.item {
+        Button(_, _) => {
+          if key == Some(Key.Activate) {
+            return Clicked(node.id)
+          }
+        }
+        Field(limit, _) => {
+          var editor = self.fields.get(node.id).expect_some("registered field")
+          let old = editor.value
+          match key {
+            Some(k) => editor.key(k)
+            None => editor.insert(text, limit)
+          }
+          self.fields.insert(node.id, editor)
+          if editor.value != old {
+            return Changed(node.id, editor.value)
+          }
+          return Handled
+        }
+        _ => {
+        }
+      }
+    }
+    return Ignored
+  }
+}
+
+fn line[F](list: mut DrawList, font: F, area: Area, text: String, size: Int, ink: Color, align: Align) -> Unit where F: Typeface {
+  let x = area.x + aligned(area.w, font.width(text, size), align)
+  font.text(mut list, text, x, area.y + area.h / 2 + size / 3, size, ink)
+}
+
+fn paint_field[F](list: mut DrawList, font: F, area: Area, style: Style, editor: mut Editor, focused: Bool) -> Unit where F: Typeface {
+  let inner = area.inset(style.size / 2, 0)
+  if inner.w <= 0 {
+    return
+  }
+  if editor.stops.is_empty() || editor.measured_size != style.size {
+    editor.stops.clear()
+    for i in 0..=editor.value.len() {
+      editor.stops.push(font.width(editor.value[..i], style.size))
+    }
+    editor.measured_size = style.size
+  }
+  let caret = editor.stops[editor.cursor]
+  let bar = (style.size / 10).max(1)
+  let room = (inner.w - bar).max(0)
+  editor.offset = editor.offset.max(caret - room).min(caret).min((editor.stops[^1] - room).max(0))
+  let start = inner.x - editor.offset
+  let top = inner.y + (inner.h - style.size) / 2
+  list.push_clip(inner.rect())
+  if focused && editor.anchor != editor.cursor {
+    let anchor = editor.stops[editor.anchor]
+    list.fill(
+      Area.new(start + anchor.min(caret), top, (anchor - caret).abs(), style.size).rect(),
+      style.pressed
+    )
+  }
+  font.text(mut list, editor.value, start, inner.y + inner.h / 2 + style.size / 3, style.size, style.ink)
+  if focused {
+    list.fill(Area.new(start + caret, top, bar, style.size).rect(), style.accent)
+  }
+  list.pop_clip()
+}
+
+impl Ui {
+  /// Append widget geometry and text to an existing draw list.
+  pub fn paint[F](mut self, list: mut DrawList, font: F) -> Unit where F: Typeface {
+    let hot = self.hit(self.px, self.py)
+    for node in self.nodes {
+      if node.clip.w == 0 || node.clip.h == 0 {
+        continue
+      }
+      let area = node.rect
+      let focused = node.id == self.focus
+      list.push_clip(node.clip.rect())
+      match node.item {
+        Panel(color) => list.fill(area.rect(), color)
+        Label(text, size, ink, align) => line(mut list, font, area, text, size, ink, align)
+        Button(text, style) => {
+          let bg = if hot == node.id {
+            if self.capture == node.id {
+              style.pressed
+            } else {
+              style.hover
+            }
+          } else {
+            style.surface
+          }
+          list.fill(area.rect(), bg)
+          if focused {
+            let stroke = (style.size / 10).max(1)
+            list.fill(Area.new(area.x, area.y + area.h - stroke, area.w, stroke).rect(), style.accent)
+          }
+          line(mut list, font, area, text, style.size, style.ink, Align.Center)
+        }
+        Field(_, style) => {
+          let stroke = (style.size / 10).max(1)
+          list.fill(
+            area.rect(),
+            if focused {
+              style.accent
+            } else {
+              style.hover
+            }
+          )
+          list.fill(area.inset(stroke, stroke).rect(), style.surface)
+          var editor = self.fields.get(node.id).expect_some("registered field")
+          paint_field(mut list, font, area, style, mut editor, focused)
+          self.fields.insert(node.id, editor)
+        }
+        Scroll(_) => {
+        }
+      }
+      list.pop_clip()
+    }
+  }
+}
