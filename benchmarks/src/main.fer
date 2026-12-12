@@ -1,0 +1,149 @@
+use std.env.Env
+use std.runtime.{allocations, frees}
+use mixer.Msg
+use ui.scene.Scene
+use ui.view.Surface
+use ui_text.typeface.Typeface
+use ui_vk.Painter
+use vulkan.capture.{CAPTURE_FORMAT, Capture}
+use vulkan.command.{ClearValue, CommandPool}
+use vulkan.device.{Device, DeviceInfo, Submit}
+use vulkan.instance.{Instance, InstanceInfo}
+use vulkan.pipeline.{Attachment, Framebuffer, RenderPass}
+use vulkan.sync.Fence
+use vulkan.timestamps.{GpuTimer, timestamp_bits}
+use vulkan.sys.vulkan_core.{VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_QUEUE_GRAPHICS_BIT, VkImageLayout}
+use pkg.workload.{WIDTH, HEIGHT, VIEWPORT, workload, build, advance, check_scene}
+
+// Separate exercise for attributing process RSS without a Vulkan device.
+fn cpu_only(env: Env, warm: Int, count: Int) -> Unit {
+  let fonts = Typeface.system()
+  let kind = workload("controls")
+  var surface = Surface[Msg].new()
+  env.console.print("frame,managed_live,cached_runs,instances")
+  for i in 0..(warm + count) {
+    let _ = build(mut surface, kind, i)
+    surface.layout(VIEWPORT, 1.0f32, i.to_f64() * 1000.0 / 60.0, fonts)
+    var scene = Scene.new(WIDTH, HEIGHT)
+    surface.paint(mut scene, fonts)
+    let live = allocations() - frees()
+    env.console.print("{i - warm},{live},{fonts.cached_runs()},{scene.items.len()}")
+  }
+}
+
+fn main(env: Env) -> Unit {
+  let args = env.args.values()
+  if args.len() != 3 {
+    panic("usage: ui-bench WORKLOAD WARMUP SAMPLES")
+  }
+  let warm = Int.parse(args[1]).unwrap_or(0)
+  let count = Int.parse(args[2]).unwrap_or(0)
+  if warm < 1 || count < 1 || warm > 1000 || count > 10000 {
+    panic("choose 1..1000 warmups and 1..10000 samples")
+  }
+  if args[0] == "cpu-controls" {
+    return cpu_only(env, warm, count)
+  }
+  let kind = workload(args[0])
+  let instance = Instance.new(InstanceInfo.new("ui_bench")).expect_ok("Vulkan instance")
+  let gpu = instance.preferred_gpu().expect_ok("GPU")
+  let family = gpu.find_queue_family(VK_QUEUE_GRAPHICS_BIT).expect_ok("graphics queue").index
+  let device = Device.new(gpu, DeviceInfo.new(family)).expect_ok("logical device")
+  let props = gpu.properties()
+  let bits = timestamp_bits(gpu, family)
+  env.console.print(
+    "# {props.name} | driver {props.driver_version} | {props.timestamp_period} ns/tick | {bits} bits | {WIDTH}x{HEIGHT}"
+  )
+  let timer = GpuTimer.new(device, family).expect_ok("GPU timestamps")
+  let pool = CommandPool.new(device, family, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT).expect_ok("pool")
+  let cmd = pool.allocate().expect_ok("command buffer")
+  let pass = RenderPass.new(device, [Attachment.color(CAPTURE_FORMAT, VkImageLayout.TransferSrcOptimal)]).expect_ok("pass")
+  let capture = Capture.new(device, WIDTH, HEIGHT).expect_ok("capture")
+  let fb = Framebuffer.new(device, pass, [capture.view()], WIDTH, HEIGHT).expect_ok("framebuffer")
+  let done = Fence.new(device, false).expect_ok("fence")
+  let queue = device.queue(family, 0)
+  let fonts = Typeface.system()
+  if !fonts.is_ready() {
+    panic("no fonts")
+  }
+  var painter = Painter.new(device, pass, CAPTURE_FORMAT, 1, 8192, []).expect_ok("painter")
+  var surface = Surface[Msg].new()
+  var uploaded = 0
+  var visible = 0
+  env.console.print(
+    "frame,build_ns,layout_ns,paint_ns,prepare_ns,record_ns,gpu_ns,allocs,draws,instances,uploaded_bytes,image_uploads,atlas_misses,atlas_bytes,layer_bytes,built,visible,managed_live,cached_runs"
+  )
+  for i in 0..(warm + count) {
+    if i > 0 {
+      done.reset().expect_ok("reset fence")
+      cmd.reset().expect_ok("reset command buffer")
+    }
+    let now = i.to_f64() * 1000.0 / 60.0
+    advance(mut surface, kind, i)
+    cmd.begin(0u32).expect_ok("begin")
+    timer.start(cmd)
+    let misses = fonts.misses()
+    let before = allocations()
+    let start = env.clock.now()
+    let built = build(mut surface, kind, i)
+    let layout = env.clock.now()
+    surface.layout(VIEWPORT, 1.0f32, now, fonts)
+    let painting = env.clock.now()
+    var scene = Scene.new(WIDTH, HEIGHT)
+    surface.paint(mut scene, fonts)
+    let upload = env.clock.now()
+    if fonts.revision() != uploaded {
+      for page in 1..(fonts.pages() + 1) {
+        if fonts.version(page) > uploaded {
+          painter.set_image(page, fonts.image(page)).expect_ok("atlas")
+        }
+      }
+    }
+    let frame = painter.prepare(device, cmd, 0, scene, WIDTH, HEIGHT, (now / 1000.0).to_f32()).expect_ok("prepare")
+    let record = env.clock.now()
+    cmd.begin_render_pass(pass, fb, [ClearValue.Color(0.0f32, 0.0f32, 0.0f32, 1.0f32)])
+    painter.record(cmd, frame).expect_ok("draw")
+    cmd.end_render_pass()
+    let finish = env.clock.now()
+    let allocated = allocations() - before
+    timer.finish(cmd)
+    if i == 0 {
+      capture.record_copy(cmd)
+    }
+    cmd.end().expect_ok("end")
+    queue.submit(Submit.of(cmd.id()), done).expect_ok("submit")
+    painter.submitted(frame).expect_ok("submitted")
+    uploaded = fonts.revision()
+    done.wait().expect_ok("GPU completion")
+    let gpu_ns = timer.nanoseconds().expect_ok("timestamps")
+    if i == 0 {
+      let pixels = capture.pixels().expect_ok("readback")
+      var covered = false
+      for step in 0..100 {
+        let p = pixels.get((step * 177) % WIDTH, (step * 283) % HEIGHT).expect_some("readback pixel")
+        if p.r > 0u8 || p.g > 0u8 || p.b > 0u8 {
+          covered = true
+        }
+      }
+      if !covered {
+        panic("readback is empty")
+      }
+    }
+    if i == 0 || i == warm || i + 1 == warm + count {
+      visible = check_scene(surface, kind, scene)
+    }
+    let live = allocations() - frees()
+    let cached = fonts.cached_runs()
+    let frame_id = i - warm
+    let b = (layout - start).as_nanoseconds()
+    let l = (painting - layout).as_nanoseconds()
+    let p = (upload - painting).as_nanoseconds()
+    let u = (record - upload).as_nanoseconds()
+    let r = (finish - record).as_nanoseconds()
+    let missed = fonts.misses() - misses
+    let atlas = fonts.pages() * 4194304
+    env.console.print(
+      "{frame_id},{b},{l},{p},{u},{r},{gpu_ns},{allocated},{frame.draws},{frame.instances},{frame.uploaded_bytes},{frame.image_uploads},{missed},{atlas},{frame.layer_bytes},{built},{visible},{live},{cached}"
+    )
+  }
+}

@@ -1,0 +1,29 @@
+version = 1
+root = "."
+
+[[packages]]
+source = "."
+name = "mixer"
+version = "0.1.0"
+fingerprint = "fnv1a64:d4aa27c46676f323"
+
+[packages.dependencies]
+draw = "registry+https://pkg.ferron-lang.dev/ferrebar/draw@0.1.0"
+ui = "registry+https://pkg.ferron-lang.dev/ferrebar/ui@0.1.0"
+
+[[packages]]
+source = "registry+https://pkg.ferron-lang.dev/ferrebar/draw@0.1.0"
+name = "draw"
+version = "0.1.0"
+fingerprint = "fnv1a64:2661b21514ca61b4"
+checksum = "sha256:aa8f491bb42ac8c934c032c91804557510737416d91aef587813f9ad47917733"
+
+[[packages]]
+source = "registry+https://pkg.ferron-lang.dev/ferrebar/ui@0.1.0"
+name = "ui"
+version = "0.1.0"
+fingerprint = "fnv1a64:305d3b2a6324b0b2"
+checksum = "sha256:52d74223f8cf2db18dc3c781af558b3d700a566155fde7f36178aa2d4812b082"
+
+[packages.dependencies]
+draw = "registry+https://pkg.ferron-lang.dev/ferrebar/draw@0.1.0"

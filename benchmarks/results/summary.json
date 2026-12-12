@@ -1,0 +1,413 @@
+{
+  "warmup": 16,
+  "count": 100,
+  "cpu": "AMD Ryzen 9 7900X3D 12-Core Processor",
+  "kernel": "7.3.6-17-omarchy",
+  "compiler": "anvil 0.11.0-alpha.5",
+  "samples": {
+    "panel": {
+      "gpu": "NVIDIA GeForce RTX 4090 | driver 2601861248 | 1 ns/tick | 64 bits | 1280x800",
+      "peak_rss_kib": 159652,
+      "metrics": {
+        "build_ns": {
+          "median": 31334.5,
+          "p95": 36710.0,
+          "first": 66916.0
+        },
+        "layout_ns": {
+          "median": 38582.5,
+          "p95": 44254.0,
+          "first": 467843.0
+        },
+        "paint_ns": {
+          "median": 13906.5,
+          "p95": 14156.0,
+          "first": 26129.0
+        },
+        "prepare_ns": {
+          "median": 12293.5,
+          "p95": 12754.0,
+          "first": 2655420.0
+        },
+        "record_ns": {
+          "median": 15619.0,
+          "p95": 17203.0,
+          "first": 38112.0
+        },
+        "gpu_ns": {
+          "median": 7392.0,
+          "p95": 8000.0,
+          "first": 170464.0
+        },
+        "allocs": {
+          "median": 1497.0,
+          "p95": 1497.0,
+          "first": 1997.0
+        },
+        "draws": {
+          "median": 9.0,
+          "p95": 9.0,
+          "first": 9.0
+        },
+        "instances": {
+          "median": 51.0,
+          "p95": 51.0,
+          "first": 51.0
+        },
+        "uploaded_bytes": {
+          "median": 13056.0,
+          "p95": 13056.0,
+          "first": 4207364.0
+        },
+        "image_uploads": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 2.0
+        },
+        "atlas_misses": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 41.0
+        },
+        "atlas_bytes": {
+          "median": 4194304.0,
+          "p95": 4194304.0,
+          "first": 4194304.0
+        },
+        "layer_bytes": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 0.0
+        },
+        "built": {
+          "median": 1.0,
+          "p95": 1.0,
+          "first": 1.0
+        },
+        "visible": {
+          "median": 1.0,
+          "p95": 1.0,
+          "first": 1.0
+        },
+        "managed_live": {
+          "median": 559.0,
+          "p95": 559.0,
+          "first": 554.0
+        },
+        "cached_runs": {
+          "median": 5.0,
+          "p95": 5.0,
+          "first": 5.0
+        },
+        "cpu_ns": {
+          "median": 112126.5,
+          "p95": 120367.0,
+          "first": 3254420.0
+        }
+      }
+    },
+    "controls": {
+      "gpu": "NVIDIA GeForce RTX 4090 | driver 2601861248 | 1 ns/tick | 64 bits | 1280x800",
+      "peak_rss_kib": 262868,
+      "metrics": {
+        "build_ns": {
+          "median": 1135993.5,
+          "p95": 1272431.0,
+          "first": 1456238.0
+        },
+        "layout_ns": {
+          "median": 2223560.0,
+          "p95": 2492222.0,
+          "first": 9977526.0
+        },
+        "paint_ns": {
+          "median": 1878845.0,
+          "p95": 2101345.0,
+          "first": 2182708.0
+        },
+        "prepare_ns": {
+          "median": 1079662.5,
+          "p95": 1297808.0,
+          "first": 4278393.0
+        },
+        "record_ns": {
+          "median": 1939645.0,
+          "p95": 1974185.0,
+          "first": 1922507.0
+        },
+        "gpu_ns": {
+          "median": 62944.0,
+          "p95": 63488.0,
+          "first": 224576.0
+        },
+        "allocs": {
+          "median": 123276.0,
+          "p95": 123276.0,
+          "first": 144060.0
+        },
+        "draws": {
+          "median": 2000.0,
+          "p95": 2000.0,
+          "first": 2000.0
+        },
+        "instances": {
+          "median": 3890.0,
+          "p95": 3890.0,
+          "first": 3890.0
+        },
+        "uploaded_bytes": {
+          "median": 995840.0,
+          "p95": 995840.0,
+          "first": 5190148.0
+        },
+        "image_uploads": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 2.0
+        },
+        "atlas_misses": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 10.0
+        },
+        "atlas_bytes": {
+          "median": 4194304.0,
+          "p95": 4194304.0,
+          "first": 4194304.0
+        },
+        "layer_bytes": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 0.0
+        },
+        "built": {
+          "median": 1000.0,
+          "p95": 1000.0,
+          "first": 1000.0
+        },
+        "visible": {
+          "median": 1000.0,
+          "p95": 1000.0,
+          "first": 1000.0
+        },
+        "managed_live": {
+          "median": 24023.0,
+          "p95": 24023.0,
+          "first": 23022.0
+        },
+        "cached_runs": {
+          "median": 1000.0,
+          "p95": 1000.0,
+          "first": 1000.0
+        },
+        "cpu_ns": {
+          "median": 8310926.5,
+          "p95": 9137652.0,
+          "first": 19817372.0
+        }
+      }
+    },
+    "virtual": {
+      "gpu": "NVIDIA GeForce RTX 4090 | driver 2601861248 | 1 ns/tick | 64 bits | 1280x800",
+      "peak_rss_kib": 160992,
+      "metrics": {
+        "build_ns": {
+          "median": 48011.0,
+          "p95": 57439.0,
+          "first": 77526.0
+        },
+        "layout_ns": {
+          "median": 93131.0,
+          "p95": 101372.0,
+          "first": 451362.0
+        },
+        "paint_ns": {
+          "median": 74170.0,
+          "p95": 81313.0,
+          "first": 125176.0
+        },
+        "prepare_ns": {
+          "median": 53335.5,
+          "p95": 78288.0,
+          "first": 3262275.0
+        },
+        "record_ns": {
+          "median": 67557.0,
+          "p95": 70853.0,
+          "first": 87185.0
+        },
+        "gpu_ns": {
+          "median": 13664.0,
+          "p95": 15136.0,
+          "first": 186208.0
+        },
+        "allocs": {
+          "median": 4987.0,
+          "p95": 5117.0,
+          "first": 6409.0
+        },
+        "draws": {
+          "median": 64.0,
+          "p95": 64.0,
+          "first": 64.0
+        },
+        "instances": {
+          "median": 257.0,
+          "p95": 289.0,
+          "first": 247.0
+        },
+        "uploaded_bytes": {
+          "median": 65792.0,
+          "p95": 73984.0,
+          "first": 4257540.0
+        },
+        "image_uploads": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 2.0
+        },
+        "atlas_misses": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 16.0
+        },
+        "atlas_bytes": {
+          "median": 4194304.0,
+          "p95": 4194304.0,
+          "first": 4194304.0
+        },
+        "layer_bytes": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 0.0
+        },
+        "built": {
+          "median": 38.0,
+          "p95": 38.0,
+          "first": 35.0
+        },
+        "visible": {
+          "median": 32.0,
+          "p95": 32.0,
+          "first": 32.0
+        },
+        "managed_live": {
+          "median": 1447.5,
+          "p95": 1702.0,
+          "first": 1031.0
+        },
+        "cached_runs": {
+          "median": 100.5,
+          "p95": 145.0,
+          "first": 35.0
+        },
+        "cpu_ns": {
+          "median": 339841.5,
+          "p95": 379206.0,
+          "first": 4003524.0
+        }
+      }
+    },
+    "meters": {
+      "gpu": "NVIDIA GeForce RTX 4090 | driver 2601861248 | 1 ns/tick | 64 bits | 1280x800",
+      "peak_rss_kib": 165048,
+      "metrics": {
+        "build_ns": {
+          "median": 255622.0,
+          "p95": 308391.0,
+          "first": 412077.0
+        },
+        "layout_ns": {
+          "median": 433452.5,
+          "p95": 474205.0,
+          "first": 537114.0
+        },
+        "paint_ns": {
+          "median": 35557.0,
+          "p95": 36388.0,
+          "first": 64521.0
+        },
+        "prepare_ns": {
+          "median": 39485.0,
+          "p95": 64111.0,
+          "first": 2819310.0
+        },
+        "record_ns": {
+          "median": 7329.0,
+          "p95": 7935.0,
+          "first": 29285.0
+        },
+        "gpu_ns": {
+          "median": 12000.0,
+          "p95": 12608.0,
+          "first": 174336.0
+        },
+        "allocs": {
+          "median": 12399.0,
+          "p95": 12599.0,
+          "first": 12653.0
+        },
+        "draws": {
+          "median": 1.0,
+          "p95": 1.0,
+          "first": 1.0
+        },
+        "instances": {
+          "median": 200.0,
+          "p95": 200.0,
+          "first": 200.0
+        },
+        "uploaded_bytes": {
+          "median": 51200.0,
+          "p95": 51200.0,
+          "first": 4245508.0
+        },
+        "image_uploads": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 2.0
+        },
+        "atlas_misses": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 0.0
+        },
+        "atlas_bytes": {
+          "median": 4194304.0,
+          "p95": 4194304.0,
+          "first": 4194304.0
+        },
+        "layer_bytes": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 0.0
+        },
+        "built": {
+          "median": 200.0,
+          "p95": 200.0,
+          "first": 200.0
+        },
+        "visible": {
+          "median": 200.0,
+          "p95": 200.0,
+          "first": 200.0
+        },
+        "managed_live": {
+          "median": 5170.0,
+          "p95": 5170.0,
+          "first": 5169.0
+        },
+        "cached_runs": {
+          "median": 0.0,
+          "p95": 0.0,
+          "first": 0.0
+        },
+        "cpu_ns": {
+          "median": 770293.0,
+          "p95": 883747.0,
+          "first": 3862307.0
+        }
+      }
+    }
+  }
+}

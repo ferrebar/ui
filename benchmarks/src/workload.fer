@@ -1,0 +1,156 @@
+// Every benchmark builds an actual message-bearing View and publishes it.
+use draw.Rect
+use mixer.{Mixer, Msg}
+use ui.scene.Scene
+use ui.style.{Style, Theme}
+use ui.view.{Event, Role, Surface, View}
+use ui_text.typeface.Typeface
+
+pub const WIDTH: Int = 1280
+pub const HEIGHT: Int = 800
+pub const VIEWPORT: Rect = Rect.new(0.0f32, 0.0f32, 1280.0f32, 800.0f32)
+
+#[derive(Eq)]
+pub type Workload = | Panel | Controls | Virtual | Meters
+
+pub fn workload(name: String) -> Workload {
+  match name {
+    "panel" => return Panel
+    "controls" => return Controls
+    "virtual" => return Virtual
+    "meters" => return Meters
+    _ => panic("workload must be panel, controls, virtual or meters")
+  }
+}
+
+/// Scroll events are outside build timing. View construction reads the
+/// current scroll offset to choose a different slice on each iteration.
+pub fn advance(surface: mut Surface[Msg], kind: Workload, index: Int) -> Unit {
+  if kind == Workload.Virtual && index > 0 {
+    let reply = surface.dispatch(Event.Wheel(12.0f32, 12.0f32, 25.0f32))
+    if !reply.consumed {
+      panic("virtual list did not scroll")
+    }
+  }
+}
+
+pub fn build(surface: mut Surface[Msg], kind: Workload, index: Int) -> Int {
+  var view = surface.view()
+  let theme = Theme.dark()
+  var built = 0
+  match kind {
+    Panel => {
+      Mixer.new().desktop(mut view)
+      built = 1
+    }
+    Controls => {
+      let button = Style.new().width(50).height(18).size(12).pad(0).surface(theme.control).radius(3)
+      for y in 0..40 {
+        view.row("r{y}", Style.new().width(WIDTH).height(20).gap(1))
+        for x in 0..25 {
+          view.button("b{x}", "{built}", Msg.Toggle, button)
+          built += 1
+        }
+        view.end()
+      }
+    }
+    Virtual => {
+      let rows = view.virtual_list("rows", 100000, 25, HEIGHT, 3, Style.new().width(WIDTH))
+      let row = Style.new().width(WIDTH).height(25).size(15).surface(theme.control)
+      for i in rows.first..rows.end {
+        view.button("entry{i}", "Track {i}", Msg.Toggle, row)
+        built += 1
+      }
+      view.end()
+    }
+    Meters => {
+      let meter = Style.new().width(62).height(76).accent(theme.accent)
+      for y in 0..10 {
+        view.row("r{y}", Style.new().width(WIDTH).height(80).gap(2))
+        for x in 0..20 {
+          // Repeatable phase offsets. Retarget all 200 levels every six frames.
+          let level = ((built * 37 + (index / 6) * 17) % 101).to_f64() / 100.0
+          view.meter("m{x}", level.to_f32(), meter)
+          built += 1
+        }
+        view.end()
+      }
+    }
+  }
+  surface.build(view)
+  return built
+}
+
+pub fn check_scene(surface: Surface[Msg], kind: Workload, scene: Scene) -> Int {
+  let errors = surface.diagnostics()
+  if !errors.is_empty() {
+    panic("layout reported {errors[0]}")
+  }
+  if !scene.balanced() || scene.items.is_empty() {
+    panic("empty or unbalanced scene")
+  }
+  var buttons = 0
+  var meters = 0
+  for item in surface.semantics() {
+    if item.role == Role.Button {
+      buttons += 1
+    }
+    if item.role == Role.Meter {
+      meters += 1
+    }
+  }
+  match kind {
+    Panel => {
+      if meters != 1 || buttons != 1 {
+        panic("incomplete panel")
+      }
+      return 1
+    }
+    Controls => {
+      if buttons != 1000 {
+        panic("expected 1000 visible buttons, got {buttons}")
+      }
+      return buttons
+    }
+    Virtual => {
+      if buttons != 32 {
+        panic("expected 32 visible rows, got {buttons}")
+      }
+      return buttons
+    }
+    Meters => {
+      if meters != 200 {
+        panic("expected 200 visible meters, got {meters}")
+      }
+      return meters
+    }
+  }
+}
+
+#[test("all workloads build and paint the advertised visible counts")]
+fn workloads() -> Unit {
+  let fonts = Typeface.system()
+  for kind in [Workload.Panel, Workload.Controls, Workload.Virtual, Workload.Meters] {
+    var surface = Surface[Msg].new()
+    var old = ""
+    for i in [0, 6, 9] {
+      advance(mut surface, kind, i)
+      let built = build(mut surface, kind, i)
+      surface.layout(VIEWPORT, 1.0f32, i.to_f64() * 1000.0 / 60.0, fonts)
+      var scene = Scene.new(WIDTH, HEIGHT)
+      surface.paint(mut scene, fonts)
+      let visible = check_scene(surface, kind, scene)
+      expect.equal(built >= visible, true)
+      if kind == Workload.Virtual {
+        expect.equal(built <= 38, true)
+        let top = surface.hit(12.0f32, 12.0f32)
+        expect.equal(top != old, true)
+        old = top
+      }
+      if kind == Workload.Meters && i == 9 {
+        let first = surface.inspect("/r0/m0").expect_some("meter")
+        expect.equal(first.params[0] > 0.0f32 && first.params[0] < 0.17f32, true)
+      }
+    }
+  }
+}

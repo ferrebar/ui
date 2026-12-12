@@ -12,11 +12,14 @@ and depend only on the `draw` package.
 
 - [Headless widgets](examples/headless/src/main.fer) demonstrate text input, keyboard focus and button events.
 - [Components](examples/components/src/main.fer) measures layout and painting for large views and animated controls.
+- [Mixer](examples/mixer/) shows how a volume control handles input and updates its state.
 - [UI Showcase](https://github.com/ferrebar/studio) is a Linux demo with a music player, dockable panels and live theme controls.
+
+See [UI benchmarks](benchmarks/) for frame timings and memory measurements.
 
 ### Run the headless examples
 
-Use Ferron and Anvil 0.11.0-alpha.5. The two examples in this repository run without a display.
+Use Ferron and Anvil 0.11.0-alpha.5. The following two examples run without a display.
 
 ```sh
 anvil fmt --check

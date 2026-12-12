@@ -1,0 +1,134 @@
+// One component and reducer shared by the native desktop and Chimes.
+use draw.Color
+use ui.motion.{Motion, Property}
+use ui.style.{Style, Length, Theme}
+use ui.view.View
+
+#[derive(Eq)]
+pub type Msg = | Volume(value: f32) | Toggle | Rename(value: String)
+
+pub struct Mixer {
+  pub volume: f32,
+  pub muted: Bool,
+  pub name: String,
+}
+
+fn volume(value: f32) -> Msg {
+  return Volume(value)
+}
+fn rename(value: String) -> Msg {
+  return Rename(value)
+}
+
+impl Mixer {
+  pub fn new() -> Mixer {
+    return Mixer { volume: 0.68f32, muted: false, name: "Chimes" }
+  }
+
+  pub fn gain(self) -> f64 {
+    if self.muted {
+      return 0.0
+    }
+    return f64.from(self.volume)
+  }
+
+  pub fn update(mut self, msg: Msg) -> Unit {
+    match msg {
+      Volume(level) if level.is_finite() => self.volume = level.clamp(0.0f32, 1.0f32)
+      Volume(_) => {
+      }
+      Toggle => self.muted = !self.muted
+      Rename(name) => self.name = name
+    }
+  }
+
+  /// The branded control is the same in both hosts. The desktop adds a preset editor.
+  pub fn panel(self, cx: mut View[Msg], theme: Theme) -> Unit {
+    let ink = theme.ink
+    let accent = theme.accent
+    let percent = (self.gain() * 100.0).round().try_to_int().unwrap_or(0)
+    let width = Length.Fraction(1.0f32)
+    let shadow = Color.rgba(0.01f32, 0.013f32, 0.035f32, 0.35f32)
+    cx.column(
+      "mixer",
+      Style.new().w(width).max_width(352).pad(24).gap(14).radius(20).surface(theme.panel).shadow(shadow, 18, 7)
+    )
+    cx.name("Mixer")
+    cx.row("headline", Style.new().w(width).height(34))
+    cx.label("Music", Style.new().w(Length.Grow(1.0f32)).size(23).ink(ink))
+    cx.label(
+      if self.muted {
+        "Muted"
+      } else {
+        "{percent} %"
+      },
+      Style.new().w(Length.Fit).size(18).ink(accent)
+    )
+    cx.end()
+    cx.meter("meter", self.gain().to_f32(), Style.new().height(76).w(width).accent(accent))
+    cx.name("Level")
+    cx.slider("volume", self.volume, volume, Style.new().height(32).radius(10).w(width).accent(accent))
+    cx.name("Volume")
+    cx.button(
+      "mute",
+      if self.muted {
+        "Unmute"
+      } else {
+        "Mute"
+      },
+      Toggle,
+      Style.new().w(width).height(46).size(16).radius(11).surface(theme.control).ink(ink)
+        .hover(Style.new().lift(2).surface(theme.hover))
+        .pressed(Style.new().surface(theme.pressed).translate(0, 1))
+        .transition(Property.TranslateY, Motion.out(120))
+        .transition(Property.Background, Motion.out(140))
+    )
+    cx.end()
+  }
+
+  pub fn desktop(self, cx: mut View[Msg]) -> Unit {
+    let theme = Theme.light()
+    cx.column("window", Style.new().fill().center().gap(18).pad(16))
+    self.panel(mut cx, theme)
+    cx.column("preset", Style.new().w(Length.Fraction(1.0f32)).max_width(352).gap(6))
+    cx.label("Preset name", Style.new().size(14).ink(theme.ink))
+    cx.field(
+      "name",
+      self.name,
+      64,
+      rename,
+      Style.new().height(44).size(17).radius(10).pad(12).surface(theme.panel).ink(theme.ink)
+    )
+    cx.name("Preset name")
+    cx.end()
+    cx.end()
+  }
+
+  pub fn overlay(self, cx: mut View[Msg]) -> Unit {
+    var theme = Theme.dark()
+    theme.accent = Color.rgba(1.0f32, 0.57f32, 0.16f32, 1.0f32)
+    cx.modal(
+      "pause",
+      Style.new().fill().center().pad(16).surface(Color.rgba(0.012f32, 0.016f32, 0.049f32, 0.88f32)).gap(18)
+    )
+    cx.label("Pause", Style.new().size(24).ink(theme.ink))
+    self.panel(mut cx, theme)
+    cx.label("Esc   Resume game", Style.new().size(15).ink(theme.ink))
+    cx.end()
+  }
+}
+
+#[test("mute restores the selected level and isolates the preset name")]
+fn gains() -> Unit {
+  var model = Mixer.new()
+  model.update(Volume(0.5f32))
+  model.update(Toggle)
+  model.update(Rename("Night"))
+  expect.equal(model.gain(), 0.0)
+  model.update(Volume(0.25f32))
+  model.update(Toggle)
+  expect.equal(model.gain(), 0.25)
+  expect.equal(model.name, "Night")
+  model.update(Volume(1.2f32))
+  expect.equal(model.gain(), 1.0)
+}
