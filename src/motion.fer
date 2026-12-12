@@ -1,0 +1,245 @@
+// Motion is sampled from an explicit clock in milliseconds.
+use std.math
+
+#[derive(Eq)]
+pub type FrameDemand = | Idle | At(time: f64) | NextFrame
+
+/// The earliest of two requests for a new frame.
+pub fn earliest(a: FrameDemand, b: FrameDemand) -> FrameDemand {
+  return match (a, b) {
+    (Idle, _) => b
+    (_, Idle) => a
+    (At(x), At(y)) => At(x.min(y))
+    _ => NextFrame
+  }
+}
+
+#[derive(Eq)]
+pub type Property = | Opacity | TranslateX | TranslateY | Scale | Radius | Width | Height | Padding | FontSize | Background | Ink | Accent | Level | Param(index: Int)
+
+#[derive(Eq)]
+type Curve = | Linear | Out | Smooth | Spring(damping: f64, hz: f64)
+
+#[derive(Eq)]
+pub struct Motion {
+  curve: Curve,
+  duration: f64,
+  wait: f64,
+}
+
+impl Motion {
+  pub fn linear(ms: Int) -> Motion {
+    return Motion { curve: Linear, duration: ms.max(0).to_f64(), wait: 0.0 }
+  }
+  pub fn out(ms: Int) -> Motion {
+    return Motion { curve: Out, duration: ms.max(0).to_f64(), wait: 0.0 }
+  }
+  pub fn smooth(ms: Int) -> Motion {
+    return Motion { curve: Smooth, duration: ms.max(0).to_f64(), wait: 0.0 }
+  }
+  /// Damping ratio and natural frequency in Hertz.
+  pub fn spring(damping: f32, hz: f32) -> Motion {
+    let ratio = f64.from(damping).clamp(0.01, 10.0)
+    let frequency = f64.from(hz).clamp(0.01, 1000.0)
+    return Motion { curve: Spring(ratio, frequency), duration: 0.0, wait: 0.0 }
+  }
+  pub fn delay(self, ms: Int) -> Motion {
+    var m = self
+    m.wait = ms.max(0).to_f64()
+    return m
+  }
+}
+
+/// Value and instantaneous derivative (units per second).
+pub struct Sample {
+  pub value: f32,
+  pub velocity: f32,
+  pub demand: FrameDemand,
+}
+
+fn still(value: f32) -> Sample {
+  return Sample { value: value, velocity: 0.0f32, demand: Idle }
+}
+
+// Analytic damped oscillator. Sampling a paused scene does not integrate a
+// potentially very large time step or depend on how many frames were skipped.
+fn oscillator(x: f64, v: f64, z: f64, w: f64, t: f64) -> Tuple[f64, f64] {
+  let d = z * w
+  if z < 1.0 {
+    let b = w * (1.0 - z * z).sqrt()
+    let k = (v + d * x) / b
+    let c = (b * t).cos()
+    let s = (b * t).sin()
+    let e = (-d * t).exp()
+    let p = e * (x * c + k * s)
+    return (p, e * b * (k * c - x * s) - d * p)
+  }
+  if z > 1.0 {
+    let b = w * (z * z - 1.0).sqrt()
+    let r = b - d
+    let q = -b - d
+    let a = (v - q * x) / (r - q)
+    let first = a * (r * t).exp()
+    let second = (x - a) * (q * t).exp()
+    return (first + second, r * first + q * second)
+  }
+  let k = v + w * x
+  let e = (-w * t).exp()
+  let p = e * (x + k * t)
+  return (p, e * k - w * p)
+}
+
+/// A sampled scalar transition. Retargeting a spring keeps the current velocity.
+pub struct Track {
+  from: f32,
+  pub target: f32,
+  velocity: f32,
+  start: f64,
+  motion: Motion,
+}
+
+impl Track {
+  pub fn new(value: f32) -> Track {
+    return Track { from: value, target: value, velocity: 0.0f32, start: 0.0, motion: Motion.linear(0) }
+  }
+  pub fn retarget(mut self, value: f32, motion: Motion, now: f64) -> Unit {
+    if self.target == value {
+      return
+    }
+    let before = self.sample(now)
+    self.from = before.value
+    self.velocity = before.velocity
+    self.target = value
+    self.start = now + motion.wait
+    self.motion = motion
+  }
+  pub fn sample(self, now: f64) -> Sample {
+    if now<self.start {
+      return Sample { value: self.from, velocity: 0.0f32, demand: At(self.start) }
+    }
+    let elapsed = now - self.start
+    let delta = f64.from(self.target) - f64.from(self.from)
+    if let Spring(z, hz) = self.motion.curve {
+      let (x, v) = oscillator(-delta, f64.from(self.velocity), z, hz * 2.0 * math.PI, elapsed / 1000.0)
+      if x.abs() < 0.0001 && v.abs() < 0.001 {
+        return still(self.target)
+      }
+      return Sample { value: self.target + x.to_f32(), velocity: v.to_f32(), demand: NextFrame }
+    }
+    if elapsed >= self.motion.duration {
+      return still(self.target)
+    }
+    let t = elapsed / self.motion.duration
+    let u = 1.0 - t
+    let (progress, slope) = match self.motion.curve {
+      Out => (1.0 - u * u * u, 3.0 * u * u)
+      Smooth => (t * t * (3.0 - 2.0 * t), 6.0 * t * u)
+      _ => (t, 1.0)
+    }
+    return Sample {
+      value: self.from + (progress * delta).to_f32(),
+      velocity: (slope * delta * 1000.0 / self.motion.duration).to_f32(),
+      demand: NextFrame
+    }
+  }
+}
+
+struct Segment {
+  property: Property,
+  value: f32,
+  start: f64,
+  duration: f64,
+}
+
+/// Sequential linear keyframes. Use parallel() to combine independent channels.
+pub struct Timeline {
+  segments: List[Segment],
+  duration: f64,
+  cycles: Int,
+}
+
+impl Timeline {
+  pub fn once() -> Timeline {
+    return Timeline { segments: [], duration: 0.0, cycles: 1 }
+  }
+  pub fn to(self, property: Property, value: f32, ms: Int) -> Timeline {
+    var result = self
+    let duration = ms.max(0).to_f64()
+    result.segments.push(Segment { property: property, value: value, start: self.duration, duration: duration })
+    result.duration += duration
+    return result
+  }
+  pub fn hold(self, ms: Int) -> Timeline {
+    var result = self
+    result.duration += ms.max(0).to_f64()
+    return result
+  }
+  pub fn parallel(self, other: Timeline) -> Timeline {
+    var result = self
+    for s in other.segments {
+      result.segments.push(s)
+    }
+    result.duration = self.duration.max(other.duration)
+    return result
+  }
+  /// Zero repeats indefinitely. A zero-duration timeline always completes.
+  pub fn repeat(self, count: Int) -> Timeline {
+    var result = self
+    result.cycles = count.max(0)
+    return result
+  }
+  pub fn finished(self, elapsed: f64) -> Bool {
+    return self.duration <= 0.0 || (self.cycles>0 && elapsed>=self.duration * self.cycles.to_f64())
+  }
+  pub(pkg) fn deadline(self, start: f64) -> FrameDemand {
+    if self.cycles==0 {
+      return Idle
+    }
+    return At(start + self.duration * self.cycles.to_f64())
+  }
+  pub fn properties(self) -> List[Property] {
+    var properties: List[Property] = []
+    for segment in self.segments {
+      if !properties.contains(segment.property) {
+        properties.push(segment.property)
+      }
+    }
+    return properties
+  }
+  /// Sample at an elapsed time. Deadlines are expressed relative to timeline start.
+  pub fn sample(self, property: Property, initial: f32, elapsed: f64) -> Sample {
+    let done = self.finished(elapsed)
+    let base = if done {
+      0.0
+    } else {
+      (elapsed.max(0.0) / self.duration).floor() * self.duration
+    }
+    let time = if done {
+      self.duration
+    } else {
+      elapsed - base
+    }
+    var result = still(initial)
+    for s in self.segments {
+      if s.property!=property {
+        continue
+      }
+      if time<s.start {
+        result.demand = At(base + s.start)
+        return result
+      }
+      if time<s.start + s.duration {
+        let delta = s.value - result.value
+        result.value += delta * ((time - s.start) / s.duration).to_f32()
+        result.velocity = delta * (1000.0 / s.duration).to_f32()
+        result.demand = NextFrame
+        return result
+      }
+      result.value = s.value
+    }
+    if !done {
+      result.demand = At(base + self.duration)
+    }
+    return result
+  }
+}

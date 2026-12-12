@@ -1,0 +1,212 @@
+// Per-generation animation state, independent of the application's message type.
+use draw.Color
+use pkg.motion.{FrameDemand, Track, Property, Timeline, earliest}
+use pkg.style.{Resolved, Length}
+
+fn channels(color: Color) -> List[f32] {
+  return [color.r, color.g, color.b, color.a]
+}
+fn rgba(values: List[f32], at: Int) -> Color {
+  return Color.rgba(
+    values[at].clamp(0.0f32, 1.0f32),
+    values[at + 1].clamp(0.0f32, 1.0f32),
+    values[at + 2].clamp(0.0f32, 1.0f32),
+    values[at + 3].clamp(0.0f32, 1.0f32)
+  )
+}
+fn read(style: Resolved, params: List[f32], p: Property) -> List[f32] {
+  return match p {
+    Opacity => [style.opacity]
+    TranslateX => [style.tx]
+    TranslateY => [style.ty]
+    Scale => [style.scale]
+    Radius => [style.radius]
+    Padding => [style.pad_x, style.pad_y]
+    FontSize => [style.size]
+    Width => match style.width {
+      Fixed(n) => [n]
+      _ => []
+    }
+    Height => match style.height {
+      Fixed(n) => [n]
+      _ => []
+    }
+    Background => [
+      style.surface.r,
+      style.surface.g,
+      style.surface.b,
+      style.surface.a,
+      style.bottom.r,
+      style.bottom.g,
+      style.bottom.b,
+      style.bottom.a,
+    ]
+    Ink => channels(style.ink)
+    Accent => channels(style.accent)
+    Level => if params.is_empty() {
+      []
+    } else {
+      [params[0]]
+    }
+    Param(i) => if i>=0 && i<params.len() {
+      [params[i]]
+    } else {
+      []
+    }
+  }
+}
+fn write(style: mut Resolved, params: mut List[f32], p: Property, values: List[f32]) -> Unit {
+  if values.is_empty() {
+    return
+  }
+  let n = values[0]
+  match p {
+    Opacity => style.opacity = n.clamp(0.0f32, 1.0f32)
+    TranslateX => style.tx = n
+    TranslateY => style.ty = n
+    Scale => style.scale = n.max(0.0f32)
+    Radius => style.radius = n.max(0.0f32)
+    Padding => {
+      style.pad_x = n.max(0.0f32)
+      style.pad_y = values[1].max(0.0f32)
+    }
+    FontSize => style.size = n.max(1.0f32)
+    Width => style.width = Length.Fixed(n.max(0.0f32))
+    Height => style.height = Length.Fixed(n.max(0.0f32))
+    Background => {
+      style.surface = rgba(values, 0)
+      style.bottom = rgba(values, 4)
+    }
+    Ink => style.ink = rgba(values, 0)
+    Accent => style.accent = rgba(values, 0)
+    Level => {
+      if !params.is_empty() {
+        params[0] = n.clamp(0.0f32, 1.0f32)
+      }
+    }
+    Param(i) => {
+      if i>=0 && i<params.len() {
+        params[i] = n
+      }
+    }
+  }
+}
+
+struct Channel {
+  property: Property,
+  tracks: List[Track],
+}
+
+struct Start {
+  property: Property,
+  values: List[f32],
+}
+
+struct Playing {
+  start: f64,
+  timeline: Timeline,
+  initial: List[Start],
+}
+
+pub(pkg) struct Animation {
+  channels: List[Channel],
+  playing: Option[Playing],
+  pub(pkg) demand: FrameDemand,
+}
+
+impl Animation {
+  pub(pkg) fn new() -> Animation {
+    return Animation { channels: [], playing: None, demand: Idle }
+  }
+  pub(pkg) fn play(mut self, timeline: Timeline, now: f64, style: Resolved, params: List[f32]) -> Unit {
+    var initial: List[Start] = []
+    for p in timeline.properties() {
+      initial.push(Start { property: p, values: read(style, params, p) })
+    }
+    self.playing = Some(Playing { timeline: timeline, start: now, initial: initial })
+  }
+  /// True once, when the explicit timeline completes.
+  pub(pkg) fn update(mut self, style: mut Resolved, params: mut List[f32], now: f64, reduced: Bool) -> Bool {
+    self.demand = Idle
+    var next: List[Channel] = []
+    let transitions = style.transitions
+    for transition in transitions {
+      let property = transition.property
+      if let Some(run) = self.playing {
+        if !reduced && run.timeline.properties().contains(property) {
+          next.push(Channel { property: property, tracks: [] })
+          continue
+        }
+      }
+      var duplicate = false
+      for c in next {
+        if c.property==property {
+          duplicate = true
+        }
+      }
+      if duplicate {
+        continue
+      }
+      var tracks: List[Track] = []
+      for channel in self.channels {
+        if channel.property==property {
+          tracks = channel.tracks
+        }
+      }
+      var values = read(style, params, property)
+      if reduced || tracks.len()!=values.len() {
+        tracks.clear()
+        for v in values {
+          tracks.push(Track.new(v))
+        }
+      }
+      for i in 0..values.len() {
+        tracks[i].retarget(values[i], transition.motion, now)
+        let sample = tracks[i].sample(now)
+        values[i] = sample.value
+        self.demand = earliest(self.demand, sample.demand)
+      }
+      write(mut style, mut params, property, values)
+      next.push(Channel { property: property, tracks: tracks })
+    }
+    self.channels = next
+    if let Some(run) = self.playing {
+      let elapsed = now - run.start
+      let done = run.timeline.finished(elapsed)
+      if reduced {
+        self.playing = None
+        return true
+      }
+      if !done {
+        self.demand = earliest(self.demand, run.timeline.deadline(run.start))
+      }
+      for source in run.initial {
+        var values = source.values
+        for i in 0..values.len() {
+          let sample = run.timeline.sample(source.property, values[i], elapsed)
+          let demand: FrameDemand = match sample.demand {
+            At(t) => At(t + run.start)
+            other => other
+          }
+          self.demand = earliest(self.demand, demand)
+          values[i] = sample.value
+        }
+        write(mut style, mut params, source.property, values)
+        // Release to the current target starting from the sampled endpoint.
+        for i in 0..self.channels.len() {
+          if self.channels[i].property==source.property {
+            for v in values {
+              self.channels[i].tracks.push(Track.new(v))
+            }
+          }
+        }
+      }
+      if done {
+        self.playing = None
+        self.demand = NextFrame
+        return true
+      }
+    }
+    return false
+  }
+}

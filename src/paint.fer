@@ -1,0 +1,210 @@
+use draw.{Color, Rect}
+use pkg.layout2.{Node, Role, round}
+use pkg.style.{Direction, clear, px}
+use pkg.scene.{Font, Scene, Primitive, Kind}
+
+fn box(scene: mut Scene, rect: Rect, color: Color, radius: f32) -> Unit {
+  var p = Primitive.new(rect, color)
+  p.radius = radius
+  scene.add(p)
+}
+
+fn slider(scene: mut Scene, n: Node) -> Unit {
+  let r = n.rect
+  let s = n.resolved
+  let h = (5.0f32 * n.scale).min(r.h)
+  let x = r.x + n.inset()
+  let y = r.y + (r.h - h) * 0.5f32
+  let w = (r.w - 2.0f32 * n.inset()).max(0.0f32)
+  var rail = s.ink
+  rail.a *= 0.17f32
+  let accent = if s.disabled {
+    s.ink
+  } else {
+    s.accent
+  }
+  box(mut scene, Rect.new(x, y, w, h), rail, h * 0.5f32)
+  box(mut scene, Rect.new(x, y, w * n.level, h), accent, h * 0.5f32)
+  let radius = (8.0f32 * n.scale).min(r.h * 0.5f32)
+  let knob = Rect.new(x + w * n.level - radius, r.y + r.h * 0.5f32 - radius, 2.0f32 * radius, 2.0f32 * radius)
+  box(mut scene, knob, s.ink, radius)
+}
+
+fn field[F: affine + Font](scene: mut Scene, n: Node, font: F, focus: Bool, preedit: String, caret: Bool) -> Unit {
+  let editor = n.editor
+  let r = n.rect
+  let h = font.height(n.text, n.size)
+  let top = round(r.y + (r.h - px(h)) * 0.5f32)
+  let x = round(r.x + n.inset()) - editor.offset
+  let baseline = top + font.baseline(n.text, n.size)
+  let first = editor.anchor.min(editor.cursor)
+  let last = editor.anchor.max(editor.cursor)
+  scene.push_clip(Rect.new(r.x + n.inset(), r.y, r.w - 2.0f32 * n.inset(), r.h))
+  var text = n.text
+  var cursor = editor.cursor
+  if focus && !preedit.is_empty() {
+    let prefix = n.text[..first] + preedit
+    text = prefix + n.text[last..]
+    cursor = prefix.len().min(text.len())
+    for span in font.selection(text, n.size, first.min(text.len()), cursor) {
+      scene.fill(Rect.new(px(x + span.x), px(top + h - 1), px(span.width), 1.0f32), n.resolved.accent)
+    }
+  } else if focus && first!=last {
+    var color = n.resolved.accent
+    color.a *= 0.33f32
+    for span in font.selection(n.text, n.size, first, last) {
+      scene.fill(Rect.new(px(x + span.x), px(top), px(span.width), px(h)), color)
+    }
+  }
+  font.text(mut scene, text, x, baseline, n.size, n.resolved.ink)
+  if focus && caret {
+    let left = x + font.caret(text, n.size, cursor)
+    scene.fill(Rect.new(px(left), px(top), n.scale.max(1.0f32), px(h)), n.resolved.accent)
+  }
+  scene.pop_clip()
+}
+
+fn text[F: affine + Font](scene: mut Scene, n: Node, font: F) -> Unit {
+  let r = n.rect
+  var h = 0
+  for line in n.lines {
+    h += font.height(line, n.size)
+  }
+  var y = round(r.y + (r.h - px(h)) * 0.5f32)
+  scene.push_clip(r)
+  for line in n.lines {
+    var x = r.x + n.inset()
+    if n.role==Role.Button {
+      x = r.x + (r.w - px(font.width(line, n.size))) * 0.5f32
+    } else if n.resolved.direction==Direction.Rtl {
+      x = r.x + r.w - n.inset() - px(font.width(line, n.size))
+    }
+    font.text(mut scene, line, round(x), y + font.baseline(line, n.size), n.size, n.resolved.ink)
+    y += font.height(line, n.size)
+  }
+  scene.pop_clip()
+}
+
+fn layered(n: Node) -> Bool {
+  return n.resolved.opacity<1.0f32 || n.resolved.blur>0.0f32
+}
+fn begin(scene: mut Scene, n: Node) -> Unit {
+  let s = n.resolved
+  let r = n.rect
+  let radius = s.radius * n.scale
+  if layered(n) {
+    scene.begin_layer(r, s.opacity, s.blur * n.scale)
+  }
+  if n.visible() && s.shadow.a>0.0f32 {
+    var p = Primitive.new(Rect.new(r.x, r.y + s.shadow_y * n.scale, r.w, r.h), s.shadow)
+    p.kind = Kind.Shadow
+    p.blur = s.softness * n.scale
+    p.radius = radius
+    scene.add(p)
+  }
+  if n.visible() && (s.surface.a>0.0f32 || s.bottom.a>0.0f32 || s.stroke>0.0f32 || s.backdrop>0.0f32) {
+    var p = Primitive.new(r, s.surface)
+    p.radius = radius
+    p.bottom = s.bottom
+    p.stroke = s.stroke * n.scale
+    p.border = s.border
+    if s.backdrop>0.0f32 {
+      p.kind = Kind.Backdrop
+      p.blur = s.backdrop * n.scale
+    }
+    scene.add(p)
+  }
+  if s.clip {
+    if s.mask {
+      scene.push_mask(r, radius)
+    } else {
+      scene.push_clip(r)
+    }
+  }
+}
+
+fn end(scene: mut Scene, n: Node) -> Unit {
+  if n.resolved.clip {
+    scene.pop_clip()
+  }
+  if layered(n) {
+    scene.end_layer()
+  }
+}
+
+pub(pkg) fn paint_tree[F: affine + Font](
+  nodes: List[Node],
+  order: List[Int],
+  viewport: Rect,
+  focus: String,
+  keyboard: Bool,
+  preedit: String,
+  caret: Bool,
+  scene: mut Scene,
+  font: F
+) -> Unit {
+  scene.push_clip(viewport)
+  var stack: List[Int] = []
+  for i in order {
+    let n = nodes[i]
+    let parent = if n.role==Role.Modal {
+      0
+    } else {
+      n.parent
+    }
+    while !stack.is_empty() && stack[^1]!=parent {
+      let previous = stack.pop().expect_some("open parent")
+      end(mut scene, nodes[previous])
+    }
+    begin(mut scene, n)
+    stack.push(i)
+    if !n.visible() {
+      continue
+    }
+    let s = n.resolved
+    if n.role==Role.Field {
+      field(mut scene, n, font, n.key==focus, preedit, caret)
+    } else if n.role==Role.Text || n.role==Role.Button {
+      text(mut scene, n, font)
+    } else if n.role==Role.Slider {
+      slider(mut scene, n)
+    } else if n.material>0 || n.texture>0 {
+      let tint = if n.material>0 {
+        s.accent
+      } else {
+        Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+      }
+      var p = Primitive.new(n.rect, tint)
+      p.kind = if n.material>0 {
+        Kind.Material
+      } else {
+        Kind.Image
+      }
+      p.texture = n.texture
+      p.material = n.material
+      p.params = n.current
+      p.radius = s.radius * n.scale
+      scene.add(p)
+    } else if let Some(element) = n.custom {
+      let paint = element.paint
+      paint(mut scene, n.rect, s)
+    }
+    if keyboard && n.key==focus {
+      var ring = Primitive.new(n.rect, clear())
+      ring.stroke = (2.0f32 * n.scale).max(1.0f32)
+      ring.radius = s.radius * n.scale
+      ring.border = s.accent
+      scene.add(ring)
+    }
+    if n.role==Role.Scroll && n.maximum>0.0f32 {
+      let h = (n.rect.h * n.rect.h / (n.rect.h + n.maximum * n.scale)).max(8.0f32).min(n.rect.h)
+      let y = n.rect.y + (n.rect.h - h) * n.offset / n.maximum
+      let w = 3.0f32 * n.scale
+      box(mut scene, Rect.new(n.rect.x + n.rect.w - w, y, w, h), s.accent, w * 0.5f32)
+    }
+  }
+  while let Some(i) = stack.pop() {
+    end(mut scene, nodes[i])
+  }
+  scene.pop_clip()
+}

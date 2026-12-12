@@ -1,0 +1,508 @@
+// Flat, preorder tree. First distribute widths, then reflow text, distribute
+// heights and register transformed hit regions. All edges stay fractional
+// until the final logical-to-framebuffer conversion.
+use draw.Rect
+use pkg.animation.Animation
+use pkg.edit.Editor
+use pkg.scene.{Font, Scene}
+use pkg.style.{Style, Resolved, Direction, Theme, Length, Align, px}
+
+#[derive(Eq)]
+pub type Role = | Column | Row | Stack | Modal | Scroll | Text | Button | Slider | Field | Meter | Canvas
+
+/// A custom leaf can participate in intrinsic measurement, hit testing and paint.
+pub struct Element {
+  pub measure: fn(f32) -> Rect,
+  pub hit: fn(Rect, f32, f32) -> Bool,
+  pub paint: fn(mut Scene, Rect, Resolved) -> Unit,
+}
+
+pub(pkg) fn round(n: f32) -> Int {
+  return f64.from(n).round().try_to_int().unwrap_or(0)
+}
+pub(pkg) fn empty() -> Rect {
+  return Rect.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+pub(pkg) fn intersect(a: Rect, b: Rect) -> Rect {
+  let x = a.x.max(b.x)
+  let y = a.y.max(b.y)
+  return Rect.new(x, y, ((a.x + a.w).min(b.x + b.w) - x).max(0.0f32), ((a.y + a.h).min(b.y + b.h) - y).max(0.0f32))
+}
+pub(pkg) fn inside(rect: Rect, radius: f32, x: f32, y: f32) -> Bool {
+  if !(x>=rect.x && y>=rect.y && x<rect.x + rect.w && y<rect.y + rect.h) {
+    return false
+  }
+  let r = radius.min(rect.w.min(rect.h) * 0.5f32)
+  if r<=0.0f32 {
+    return true
+  }
+  let dx = (x - rect.x).clamp(r, rect.w - r) - (x - rect.x)
+  let dy = (y - rect.y).clamp(r, rect.h - r) - (y - rect.y)
+  return dx * dx + dy * dy<=r * r
+}
+
+pub(pkg) struct Node {
+  pub(pkg) key: String,
+  pub(pkg) parent: Int,
+  pub(pkg) generation: Int,
+  pub(pkg) children: List[Int],
+  pub(pkg) role: Role,
+  pub(pkg) name: String,
+  pub(pkg) text: String,
+  pub(pkg) level: f32,
+  pub(pkg) limit: Int,
+  pub(pkg) editor: Editor,
+  pub(pkg) style: Style,
+  pub(pkg) resolved: Resolved,
+  pub(pkg) animation: Animation,
+  pub(pkg) material: Int,
+  pub(pkg) texture: Int,
+  pub(pkg) params: List[f32],
+  pub(pkg) current: List[f32],
+  pub(pkg) custom: Option[Element],
+  pub(pkg) rect: Rect,
+  pub(pkg) clip: Rect,
+  pub(pkg) scale: f32,
+  pub(pkg) w: f32,
+  pub(pkg) h: f32,
+  pub(pkg) x: f32,
+  pub(pkg) y: f32,
+  pub(pkg) intrinsic_w: f32,
+  pub(pkg) intrinsic_h: f32,
+  pub(pkg) baseline: f32,
+  pub(pkg) size: Int,
+  pub(pkg) lines: List[String],
+  pub(pkg) offset: f32,
+  pub(pkg) maximum: f32,
+  pub(pkg) virtual_height: f32,
+  pub(pkg) virtual_start: f32,
+  pub(pkg) actionable: Bool,
+}
+
+impl Node {
+  pub(pkg) fn new(key: String, parent: Int, role: Role, style: Style) -> Node {
+    return Node {
+      key: key,
+      parent: parent,
+      role: role,
+      style: style,
+      generation: 0,
+      children: [],
+      name: "",
+      text: "",
+      level: 0.0f32,
+      limit: 0,
+      editor: Editor.new(""),
+      resolved: Resolved.base(Theme.dark()),
+      animation: Animation.new(),
+      material: 0,
+      texture: 0,
+      params: [],
+      current: [],
+      custom: None,
+      rect: empty(),
+      clip: empty(),
+      scale: 1.0f32,
+      w: 0.0f32,
+      h: 0.0f32,
+      x: 0.0f32,
+      y: 0.0f32,
+      intrinsic_w: 0.0f32,
+      intrinsic_h: 0.0f32,
+      baseline: 0.0f32,
+      size: 16,
+      lines: [],
+      offset: 0.0f32,
+      maximum: 0.0f32,
+      virtual_height: 0.0f32,
+      virtual_start: 0.0f32,
+      actionable: false
+    }
+  }
+  pub(pkg) fn visible(self) -> Bool {
+    return self.clip.w>0.0f32 && self.clip.h>0.0f32 && self.scale>0.0f32
+  }
+  pub(pkg) fn control(self) -> Bool {
+    return self.role==Role.Button || self.role==Role.Field || self.role==Role.Slider || self.actionable
+  }
+  pub(pkg) fn resolve(
+    mut self,
+    theme: Theme,
+    parent: Resolved,
+    hover: Bool,
+    pressed: Bool,
+    focused: Bool,
+    now: f64,
+    reduced: Bool
+  ) -> Bool {
+    var s = Resolved.base(theme)
+    s.ink = parent.ink
+    s.accent = parent.accent
+    s.direction = parent.direction
+    s.size = parent.size
+    s.disabled = parent.disabled
+    if self.role==Role.Scroll {
+      s.clip = true
+    }
+    if self.role==Role.Modal {
+      s.width = Length.Fraction(1.0f32)
+      s.height = Length.Fraction(1.0f32)
+    }
+    s.resolve(self.style, theme, self.role==Role.Button || self.role==Role.Field, hover, pressed, focused)
+    var params = self.params
+    let done = self.animation.update(mut s, mut params, now, reduced)
+    self.resolved = s
+    self.current = params
+    return done
+  }
+  pub(pkg) fn inset(self) -> f32 {
+    return self.resolved.pad_x * self.scale
+  }
+  pub(pkg) fn hit(self, x: f32, y: f32) -> Bool {
+    if !inside(self.clip, 0.0f32, x, y) || !inside(self.rect, self.resolved.radius * self.scale, x, y) {
+      return false
+    }
+    if let Some(e) = self.custom {
+      let pick = e.hit
+      return pick(self.rect, x, y)
+    }
+    return true
+  }
+}
+
+fn basis(length: Length, intrinsic: f32, parent: f32, stretch: Bool) -> f32 {
+  return match length {
+    Fixed(n) => n
+    Fraction(f) => if parent>=0.0f32 {
+      parent * f
+    } else {
+      intrinsic
+    }
+    Auto | Grow(_) => if stretch && parent>=0.0f32 {
+      parent
+    } else {
+      intrinsic
+    }
+    Fit => intrinsic
+  }
+}
+
+fn shift(alignment: Align, excess: f32) -> f32 {
+  return match alignment {
+    Center => excess * 0.5f32
+    End => excess
+    _ => 0.0f32
+  }
+}
+
+fn clamp_length(node: Node, width: Bool, n: f32) -> f32 {
+  let s = node.resolved
+  return if width {
+    n.clamp(s.min_w, s.max_w)
+  } else {
+    n.clamp(s.min_h, s.max_h)
+  }
+}
+fn dimension(node: Node, width: Bool) -> Length {
+  return if width {
+    node.resolved.width
+  } else {
+    node.resolved.height
+  }
+}
+fn natural(node: Node, width: Bool) -> f32 {
+  return if width {
+    node.intrinsic_w
+  } else {
+    node.intrinsic_h
+  }
+}
+fn axis(role: Role, width: Bool) -> Bool {
+  return if width {
+    role==Role.Row
+  } else {
+    role==Role.Column || role==Role.Scroll || role==Role.Modal
+  }
+}
+
+fn wrap[F: affine + Font](text: String, size: Int, width: Int, font: F) -> List[String] {
+  var lines: List[String] = []
+  var line = ""
+  for g in text.graphemes() {
+    if g=="\n" || g=="\r\n" {
+      lines.push(line)
+      line = ""
+    } else if !line.is_empty() && font.width(line + g, size)>width {
+      lines.push(line)
+      line = g
+    } else {
+      line += g
+    }
+  }
+  lines.push(line)
+  return lines
+}
+
+fn measure[F: affine + Font](nodes: mut List[Node], width: Bool, dpi: f32, font: F) -> Unit {
+  for index in 0..nodes.len() {
+    let i = nodes.len() - 1 - index
+    let n = nodes[i]
+    let s = n.resolved
+    let size = round(s.size * dpi).max(1)
+    var value = 0.0f32
+    var baseline = 0.0f32
+    var count = 0
+    let main = axis(n.role, width)
+    for j in n.children {
+      let child = nodes[j]
+      if child.resolved.absolute || child.role==Role.Modal {
+        continue
+      }
+      let dim = dimension(child, width)
+      let v = clamp_length(child, width, basis(dim, natural(child, width), -1.0f32, false))
+      if main {
+        value += v
+      } else {
+        value = value.max(v)
+      }
+      baseline = baseline.max(child.baseline)
+      count += 1
+    }
+    if main {
+      value += px((count - 1).max(0)) * s.gap
+    }
+    if n.role==Role.Text || n.role==Role.Button || n.role==Role.Field {
+      if width {
+        value = px(font.width(n.text, size)) / dpi
+      } else {
+        let lines = if s.wrap && n.role==Role.Text {
+          wrap(n.text, size, round((n.w - 2.0f32 * s.pad_x) * dpi), font)
+        } else {
+          [n.text]
+        }
+        baseline = px(font.baseline(lines[0], size)) / dpi
+        for line in lines {
+          value += px(font.height(line, size)) / dpi
+        }
+        nodes[i].lines = lines
+      }
+    } else if n.role==Role.Slider || n.role==Role.Meter {
+      value = if width {
+        120.0f32
+      } else {
+        26.0f32
+      }
+    } else if let Some(element) = n.custom {
+      let measure_element = element.measure
+      let measured = measure_element(if width {
+        -1.0f32
+      } else {
+        n.w
+      })
+      value = if width {
+        measured.w
+      } else {
+        measured.h
+      }
+    }
+    if width {
+      nodes[i].intrinsic_w = value + 2.0f32 * s.pad_x
+    } else {
+      nodes[i].intrinsic_h = value.max(n.virtual_height) + 2.0f32 * s.pad_y
+      nodes[i].baseline = baseline + s.pad_y
+    }
+  }
+}
+
+// Freeze clamped tracks and redistribute the remaining weighted space.
+fn distribute(nodes: mut List[Node], i: Int, width: Bool, screen: f32, diagnostics: mut List[String]) -> Unit {
+  let n = nodes[i]
+  if n.children.is_empty() {
+    return
+  }
+  let s = n.resolved
+  let pad = if width {
+    s.pad_x
+  } else {
+    s.pad_y
+  }
+  let main = axis(n.role, width)
+  let extent = ((if width {
+    n.w
+  } else {
+    n.h
+  }) - pad * 2.0f32).max(0.0f32)
+  var lengths: List[f32] = []
+  var weights: List[f32] = []
+  var total = 0.0f32
+  var weight = 0.0f32
+  var count = 0
+  var baseline = 0.0f32
+  for j in n.children {
+    let child = nodes[j]
+    let style = child.resolved
+    let dim = dimension(child, width)
+    let modal = child.role==Role.Modal
+    let flow = !modal && !style.absolute
+    let stretch = !main && (s.align==Align.Stretch || i==0)
+    let available = if modal {
+      screen
+    } else {
+      extent
+    }
+    var v = clamp_length(child, width, basis(dim, natural(child, width), available, stretch))
+    var w = 0.0f32
+    if flow {
+      if let Fraction(_) = dim {
+        if dimension(n, width)==Length.Fit && i>0 {
+          diagnostics.push("relative length under fit parent at {child.key}")
+        }
+      }
+      if main {
+        if let Grow(factor) = dim {
+          w = factor.max(0.0f32)
+          if w>0.0f32 {
+            v = 0.0f32
+          }
+        }
+        total += v
+        weight += w
+        count += 1
+      } else if !width {
+        baseline = baseline.max(child.baseline + (v - child.intrinsic_h) * 0.5f32)
+      }
+    }
+    lengths.push(v)
+    weights.push(w)
+  }
+  total += px((count - 1).max(0)) * s.gap
+  while weight>0.0f32 {
+    let unit = ((extent - total) / weight).max(0.0f32)
+    // If clamps leave slack, only maxima are final. If they cause
+    // overflow, only minima are final. Freezing both can strand space.
+    var used = total
+    for k in 0..weights.len() {
+      if weights[k]<=0.0f32 {
+        continue
+      }
+      lengths[k] = clamp_length(nodes[n.children[k]], width, unit * weights[k])
+      used += lengths[k]
+    }
+    var fixed = false
+    for k in 0..weights.len() {
+      if weights[k]<=0.0f32 {
+        continue
+      }
+      let raw = unit * weights[k]
+      if (used<extent && lengths[k]<raw) || (used>extent && lengths[k]>raw) {
+        total += lengths[k]
+        weight = (weight - weights[k]).max(0.0f32)
+        weights[k] = 0.0f32
+        fixed = true
+      }
+    }
+    if !fixed {
+      total = used
+      break
+    }
+  }
+  var cursor = shift(s.justify, (extent - total).max(0.0f32))
+  if n.role==Role.Scroll && !width {
+    let maximum = (total.max(n.virtual_height) - extent).max(0.0f32)
+    nodes[i].maximum = maximum
+    nodes[i].offset = n.offset.min(maximum).max(0.0f32)
+    cursor = n.virtual_start - nodes[i].offset
+  }
+  for k in 0..n.children.len() {
+    let j = n.children[k]
+    let child = nodes[j]
+    let v = lengths[k]
+    var at = shift(s.align, extent - v)
+    if child.role==Role.Modal {
+      at = -pad
+    } else if child.resolved.absolute {
+      at = if width {
+        child.resolved.left
+      } else {
+        child.resolved.top
+      }
+    } else if main {
+      at = cursor
+      cursor += v + s.gap
+    } else if !width && s.align==Align.Baseline {
+      at = baseline - child.baseline - (v - child.intrinsic_h) * 0.5f32
+    }
+    if width {
+      if s.direction==Direction.Rtl && !child.resolved.absolute && child.role!=Role.Modal {
+        at = extent - at - v
+      }
+      nodes[j].w = v
+      nodes[j].x = at + pad
+    } else {
+      nodes[j].h = v
+      nodes[j].y = at + pad
+    }
+  }
+}
+
+fn snap(x: f32) -> f32 {
+  return px(round(x))
+}
+pub(pkg) fn arrange[F: affine + Font](nodes: mut List[Node], viewport: Rect, dpi: f32, font: F, diagnostics: mut List[String]) -> Unit {
+  nodes[0].w = viewport.w / dpi
+  nodes[0].h = viewport.h / dpi
+  nodes[0].rect = viewport
+  nodes[0].clip = viewport
+  nodes[0].scale = dpi
+  for width in [true, false] {
+    measure(mut nodes, width, dpi, font)
+    let screen = if width {
+      viewport.w / dpi
+    } else {
+      viewport.h / dpi
+    }
+    for i in 0..nodes.len() {
+      distribute(mut nodes, i, width, screen, mut diagnostics)
+    }
+  }
+  var regions: List[Rect] = [viewport]
+  var origins: List[Rect] = [viewport]
+  for i in 1..nodes.len() {
+    let n = nodes[i]
+    let parent = if n.role==Role.Modal {
+      0
+    } else {
+      n.parent
+    }
+    let origin = origins[parent]
+    let base = nodes[parent].scale
+    let s = n.resolved
+    let scale = base * s.scale
+    let x = origin.x + base * (n.x + s.tx + n.w * (1.0f32 - s.scale) * 0.5f32)
+    let y = origin.y + base * (n.y + s.ty + n.h * (1.0f32 - s.scale) * 0.5f32)
+    let rect = Rect.new(snap(x), snap(y), snap(x + n.w * scale) - snap(x), snap(y + n.h * scale) - snap(y))
+    let clip = intersect(regions[parent], rect)
+    origins.push(Rect.new(x, y, n.w * scale, n.h * scale))
+    regions.push(if s.clip {
+      clip
+    } else {
+      regions[parent]
+    })
+    nodes[i].rect = rect
+    nodes[i].clip = clip
+    nodes[i].scale = scale
+    nodes[i].size = round(s.size * scale).max(1)
+    if n.role==Role.Field {
+      var editor = n.editor
+      let size = nodes[i].size
+      let w = round(rect.w - 2.0f32 * s.pad_x * scale).max(1)
+      let at = font.caret(n.text, size, editor.cursor)
+      editor.offset = editor.offset.min(at).max(at - w + 1).max(0)
+      editor.stops.clear()
+      for j in 0..=n.text.len() {
+        editor.stops.push(font.caret(n.text, size, j))
+      }
+      nodes[i].editor = editor
+    }
+  }
+}

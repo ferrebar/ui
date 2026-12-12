@@ -1,0 +1,1194 @@
+// A temporary View describes the model. One long-lived Surface owns a
+// generation for each scoped key and is the only input owner for that tree.
+use std.collections.Map
+use draw.Rect
+use pkg.Pointer
+use pkg.edit.{Editor, Key}
+use pkg.scene.{Font, Scene, Primitive}
+use pkg.paint.paint_tree
+use pkg.style.{Style, Theme, Resolved, px, clear}
+use pkg.motion.{FrameDemand, Motion, Property, Timeline, earliest}
+use pkg.layout2.{Node, arrange, inside, round, empty}
+pub use pkg.layout2.{Role, Element}
+
+#[derive(Eq)]
+pub type Event =
+  | Pointer(kind: Pointer, x: f32, y: f32)
+  | Wheel(x: f32, y: f32, delta: f32)
+  | Press(key: Key)
+  | Release(key: Key)
+  | Text(text: String)
+  | Blur | Cancel | Escape
+
+#[derive(Eq)]
+pub type Phase = | Capture | Target | Bubble
+
+#[derive(Eq)]
+pub type Trigger = | Down | Up | Move | Scroll | KeyPress(key: Key) | KeyRelease(key: Key) | Commit | Escape
+
+pub struct Policy {
+  pub stop: Bool,
+  pub prevent: Bool,
+  pub consume: Bool,
+}
+
+impl Policy {
+  pub fn observe() -> Policy {
+    return Policy { stop: false, prevent: false, consume: false }
+  }
+  pub fn handle() -> Policy {
+    return Policy { stop: true, prevent: true, consume: true }
+  }
+}
+
+pub struct Response[M] {
+  pub consumed: Bool,
+  pub messages: List[M],
+  pub rebuild: Bool,
+  pub prevented: Bool,
+  pub stopped: Bool,
+}
+
+impl[M] Response[M] {
+  fn new() -> Response[M] {
+    return Response { consumed: false, messages: [], rebuild: false, prevented: false, stopped: false }
+  }
+}
+
+struct Listener[M] {
+  phase: Phase,
+  trigger: Trigger,
+  policy: Policy,
+  message: M,
+}
+struct Binding[M] {
+  clicked: Option[M],
+  changed: Option[fn(f32) -> M],
+  edited: Option[fn(String) -> M],
+  completed: Option[M],
+  listeners: List[Listener[M]],
+}
+
+impl[M] Binding[M] {
+  fn new() -> Binding[M] {
+    return Binding { clicked: None, changed: None, edited: None, completed: None, listeners: [] }
+  }
+}
+
+pub struct Semantic {
+  pub key: String, pub generation: Int, pub parent: String, pub role: Role, pub name: String, pub value: String, pub bounds: Rect,
+  pub focused: Bool, pub disabled: Bool, pub selected: Bool,
+}
+
+pub struct Selection {
+  pub key: String, pub text: String, pub cursor: Int, pub anchor: Int, pub limit: Int,
+}
+
+pub struct Inspector {
+  pub key: String, pub generation: Int, pub role: Role, pub style: Resolved, pub bounds: Rect, pub clip: Rect, pub material: Int,
+  pub params: List[f32], pub path: List[String], pub cause: String,
+}
+
+pub struct Rows {
+  pub first: Int,
+  pub end: Int,
+}
+
+fn empty_element(_width: f32) -> Rect {
+  return empty()
+}
+fn entire_rect(_rect: Rect, _x: f32, _y: f32) -> Bool {
+  return true
+}
+
+/// Data-only declarations for a single build, in preorder.
+pub struct View[M] {
+  nodes: List[Node],
+  bindings: List[Binding[M]],
+  stack: List[Int],
+  indices: Map[String, Int],
+  offsets: Map[String, f32],
+  errors: List[String],
+}
+
+impl[M] View[M] {
+  pub fn new() -> View[M] {
+    return View {
+      nodes: [Node.new("", 0, Role.Column, Style.new())],
+      bindings: [Binding.new()],
+      stack: [0],
+      indices: Map.new(),
+      offsets: Map.new(),
+      errors: []
+    }
+  }
+  fn add(mut self, role: Role, key: String, style: Style) -> Int {
+    let parent = self.stack[^1]
+    let base = self.nodes[parent].key
+    let count = self.nodes[parent].children.len()
+    var path = "{base}/{key}"
+    if key.is_empty() && role==Role.Text {
+      path = "{base}/#{count}"
+    } else if key.is_empty() || key.contains("/") || key.starts_with("#") || self.indices.get(path).is_some() {
+      self.errors.push("duplicate or invalid key {path}")
+      path = "{base}/#invalid-{count}"
+    }
+    let i = self.nodes.len()
+    self.nodes.push(Node.new(path, parent, role, style))
+    self.nodes[parent].children.push(i)
+    self.indices.insert(path, i)
+    self.bindings.push(Binding[M].new())
+    return i
+  }
+  fn container(mut self, role: Role, key: String, style: Style) -> Unit {
+    let i = self.add(role, key, style)
+    self.stack.push(i)
+  }
+  pub fn column(mut self, key: String, style: Style) -> Unit {
+    self.container(Role.Column, key, style)
+  }
+  pub fn row(mut self, key: String, style: Style) -> Unit {
+    self.container(Role.Row, key, style)
+  }
+  pub fn stack(mut self, key: String, style: Style) -> Unit {
+    self.container(Role.Stack, key, style)
+  }
+  pub fn modal(mut self, key: String, style: Style) -> Unit {
+    self.container(Role.Modal, key, style)
+  }
+  pub fn scroll(mut self, key: String, style: Style) -> Unit {
+    self.container(Role.Scroll, key, style)
+  }
+
+  /// Build only [first,end) rows. Initialize this View through surface.view().
+  pub fn virtual_list(mut self, key: String, count: Int, row_height: Int, height: Int, overscan: Int, style: Style) -> Rows {
+    self.scroll(key, style.height(height).gap(0).pad(0))
+    let i = self.stack[^1]
+    let stride = px(row_height.max(1))
+    let total = px(count.max(0)) * stride
+    let visible = px(height.max(0))
+    let offset = self.offsets.get(self.nodes[i].key).unwrap_or(0.0f32).clamp(0.0f32, (total - visible).max(0.0f32))
+    let first = (round((offset / stride).floor()) - overscan.max(0)).max(0)
+    let end = (round(((offset + visible) / stride).ceil()) + overscan.max(0)).min(count.max(0))
+    self.nodes[i].virtual_start = px(first) * stride
+    self.nodes[i].virtual_height = total
+    return Rows { first: first, end: end }
+  }
+  pub fn end(mut self) -> Unit {
+    if self.stack.len()>1 {
+      let _ = self.stack.pop()
+    } else {
+      self.errors.push("unmatched end")
+    }
+  }
+  pub fn label(mut self, text: String, style: Style) -> Unit {
+    self.keyed_label("", text, style)
+  }
+  pub fn keyed_label(mut self, key: String, text: String, style: Style) -> Unit {
+    let i = self.add(Role.Text, key, style)
+    self.nodes[i].text = text
+    self.nodes[i].name = text
+  }
+  pub fn button(mut self, key: String, text: String, message: M, style: Style) -> Unit {
+    let i = self.add(Role.Button, key, style)
+    self.nodes[i].text = text
+    self.nodes[i].name = text
+    self.bindings[i].clicked = Some(message)
+  }
+  pub fn slider(mut self, key: String, value: f32, change: fn(f32) -> M, style: Style) -> Unit {
+    let i = self.add(Role.Slider, key, style)
+    self.nodes[i].level = value.clamp(0.0f32, 1.0f32)
+    self.nodes[i].name = key
+    self.bindings[i].changed = Some(change)
+  }
+  pub fn field(mut self, key: String, value: String, limit: Int, change: fn(String) -> M, style: Style) -> Unit {
+    let i = self.add(Role.Field, key, style)
+    self.nodes[i].text = value
+    self.nodes[i].name = key
+    self.nodes[i].limit = limit.max(0)
+    self.nodes[i].editor = Editor.new(value)
+    self.bindings[i].edited = Some(change)
+  }
+  pub fn material(mut self, key: String, id: Int, params: List[f32], style: Style) -> Unit {
+    let i = self.add(Role.Canvas, key, style)
+    self.nodes[i].material = id
+    self.nodes[i].params = params
+  }
+  pub fn meter(mut self, key: String, level: f32, style: Style) -> Unit {
+    let i = self.add(Role.Meter, key, style.transition(Property.Level, Motion.out(180)))
+    self.nodes[i].material = 1
+    self.nodes[i].params = [level.clamp(0.0f32, 1.0f32)]
+    self.nodes[i].name = key
+  }
+  pub fn image(mut self, key: String, id: Int, style: Style) -> Unit {
+    let i = self.add(Role.Canvas, key, style)
+    self.nodes[i].texture = id
+  }
+  /// A paint-only leaf. Give it a height and an appropriate width.
+  pub fn canvas(mut self, key: String, paint: fn(mut Scene, Rect, Resolved) -> Unit, style: Style) -> Unit {
+    self.element(key, Element { measure: empty_element, hit: entire_rect, paint: paint }, style)
+  }
+  pub fn element(mut self, key: String, element: Element, style: Style) -> Unit {
+    let i = self.add(Role.Canvas, key, style)
+    self.nodes[i].custom = Some(element)
+  }
+  /// Attach behavior to the most recently declared node.
+  pub fn on_click(mut self, message: M) -> Unit {
+    self.nodes[self.nodes.len() - 1].actionable = true
+    self.bindings[self.bindings.len() - 1].clicked = Some(message)
+  }
+  pub fn name(mut self, name: String) -> Unit {
+    self.nodes[self.nodes.len() - 1].name = name
+  }
+  pub fn listen(mut self, phase: Phase, trigger: Trigger, message: M, policy: Policy) -> Unit {
+    self.bindings[self.bindings.len() - 1].listeners.push(Listener { phase: phase, trigger: trigger, message: message, policy: policy })
+  }
+}
+
+struct ModalState {
+  key: String, generation: Int, previous: String, previous_generation: Int
+}
+
+pub struct Surface[M] {
+  tree: View[M],
+  theme: Theme,
+  revision: Int,
+  serial: Int,
+  order: List[Int],
+  modals: List[ModalState],
+  focus_key: String,
+  capture_key: String,
+  hover_key: String,
+  pointer_owner: Int,
+  keys: List[Key],
+  game_keys: List[Key],
+  keyboard: Bool,
+  composing: String,
+  time: f64,
+  paused: Option[f64],
+  shift: f64,
+  reduced: Bool,
+  demand: FrameDemand,
+  cause: String,
+  diagnostics: List[String],
+  pending: List[M],
+  viewport: Rect,
+  scale: f32,
+  cache: Option[Scene],
+  dirty: Bool,
+  blink_start: f64,
+  caret_on: Bool,
+  blurred: Bool,
+}
+
+impl[M] Surface[M] {
+  pub fn new() -> Surface[M] {
+    return Surface {
+      tree: View.new(),
+      theme: Theme.dark(),
+      revision: 0,
+      serial: 0,
+      order: [],
+      modals: [],
+      focus_key: "",
+      capture_key: "",
+      hover_key: "",
+      pointer_owner: 0,
+      keys: [],
+      game_keys: [],
+      keyboard: false,
+      composing: "",
+      time: 0.0,
+      paused: None,
+      shift: 0.0,
+      reduced: false,
+      demand: Idle,
+      cause: "initial",
+      diagnostics: [],
+      pending: [],
+      cache: None,
+      dirty: true,
+      blink_start: 0.0,
+      caret_on: true,
+      blurred: false,
+      viewport: empty(),
+      scale: 1.0f32
+    }
+  }
+  pub fn view(self) -> View[M] {
+    var view: View[M] = View.new()
+    for n in self.tree.nodes {
+      if n.role==Role.Scroll {
+        view.offsets.insert(n.key, n.offset)
+      }
+    }
+    return view
+  }
+  pub fn theme(mut self, theme: Theme) -> Unit {
+    if self.theme!=theme {
+      self.theme = theme
+      self.revision += 1
+      self.invalidate("theme")
+    }
+  }
+  pub fn theme_revision(self) -> Int {
+    return self.revision
+  }
+  pub fn reduce_motion(mut self, value: Bool) -> Unit {
+    if self.reduced!=value {
+      self.reduced = value
+      self.invalidate("motion preference")
+    }
+  }
+  pub fn invalidate(mut self, reason: String) -> Unit {
+    self.demand = NextFrame
+    self.dirty = true
+    self.cache = None
+    self.cause = reason
+  }
+  pub fn demand(self) -> FrameDemand {
+    return self.demand
+  }
+  pub fn diagnostics(self) -> List[String] {
+    return self.diagnostics
+  }
+  pub fn focused(self) -> String {
+    return self.focus_key
+  }
+  pub fn captured(self) -> String {
+    return self.capture_key
+  }
+  fn index(self, key: String) -> Int {
+    return self.tree.indices.get(key).unwrap_or(0)
+  }
+  /// Compare this serial before applying delayed work. Zero means absent.
+  pub fn generation(self, key: String) -> Int {
+    return self.tree.nodes[self.index(key)].generation
+  }
+  fn modal(self) -> Int {
+    return if self.modals.is_empty() {
+      0
+    } else {
+      self.index(self.modals[^1].key)
+    }
+  }
+  fn scope(self, i: Int) -> Bool {
+    let modal = self.modal()
+    var j = i
+    while j!=0 && j!=modal {
+      j = self.tree.nodes[j].parent
+    }
+    return j==modal
+  }
+  fn eligible(self, i: Int) -> Bool {
+    let n = self.tree.nodes[i]
+    return i>0 && n.visible() && !n.resolved.disabled && n.control() && self.scope(i)
+  }
+  fn set_focus(mut self, key: String, keyboard: Bool) -> Unit {
+    if key!=self.focus_key {
+      self.composing = ""
+    }
+    self.blink_start = self.time
+    self.focus_key = key
+    self.keyboard = keyboard
+    self.invalidate("focus")
+  }
+  pub fn focus(mut self, key: String) -> Bool {
+    if !key.is_empty() && !self.eligible(self.index(key)) {
+      return false
+    }
+    self.set_focus(key, true)
+    return true
+  }
+  fn travel(mut self, previous: Bool) -> Bool {
+    let current = self.index(self.focus_key)
+    var candidates: List[Int] = []
+    var at = -1
+    for i in self.order {
+      if self.eligible(i) {
+        if i==current {
+          at = candidates.len()
+        }
+        candidates.push(i)
+      }
+    }
+    let len = candidates.len()
+    if len==0 {
+      return false
+    }
+    let next = if previous {
+      if at<=0 {
+        len - 1
+      } else {
+        at - 1
+      }
+    } else {
+      (at + 1)%len
+    }
+    let key = self.tree.nodes[candidates[next]].key
+    self.set_focus(key, true)
+    return true
+  }
+
+  /// Publish a complete build. Only matching key paths and roles retain state.
+  pub fn build(mut self, view: View[M]) -> Unit {
+    var next = view
+    if next.stack.len()!=1 {
+      next.errors.push("unclosed layout container")
+    }
+    let old_focus = self.generation(self.focus_key)
+    let old_capture = self.generation(self.capture_key)
+    let old_hover = self.generation(self.hover_key)
+    var modal_keys: List[String] = []
+    var layers: List[List[Int]] = [[]]
+    var layer_of: List[Int] = [0]
+    for i in 1..next.nodes.len() {
+      let item = next.nodes[i]
+      let j = self.index(item.key)
+      if j>0 && self.tree.nodes[j].role==item.role &&
+        next.nodes[item.parent].generation==self.tree.nodes[self.tree.nodes[j].parent].generation {
+          let old = self.tree.nodes[j]
+          next.nodes[i].generation = old.generation
+          next.nodes[i].animation = old.animation
+          next.nodes[i].offset = old.offset
+          next.bindings[i].completed = self.tree.bindings[j].completed
+          if item.role==Role.Field && item.text==old.text {
+            next.nodes[i].editor = old.editor
+          }
+        } else {
+          self.serial += 1
+          next.nodes[i].generation = self.serial
+        }
+      var layer = layer_of[item.parent]
+      if item.role==Role.Modal {
+        layer = layers.len()
+        layers.push([])
+        modal_keys.push(item.key)
+      }
+      layers[layer].push(i)
+      layer_of.push(layer)
+    }
+    self.order.clear()
+    for layer in layers {
+      for i in layer {
+        self.order.push(i)
+      }
+    }
+    self.tree = next
+    if self.generation(self.focus_key)!=old_focus {
+      self.set_focus("", false)
+    }
+    if self.generation(self.capture_key)!=old_capture {
+      self.capture_key = ""
+    }
+    if self.generation(self.hover_key)!=old_hover {
+      self.hover_key = ""
+    }
+    var common = 0
+    while common<modal_keys.len() && common<self.modals.len() && modal_keys[common]==self.modals[common].key &&
+      self.generation(modal_keys[common])==self.modals[common].generation {
+        common += 1
+      }
+    while self.modals.len()>common {
+      let closed = self.modals.pop().expect_some("modal")
+      if self.generation(closed.previous)==closed.previous_generation {
+        self.set_focus(closed.previous, true)
+      } else {
+        self.set_focus("", false)
+      }
+    }
+    for i in common..modal_keys.len() {
+      let key = modal_keys[i]
+      let previous = self.focus_key
+      let generation = self.generation(key)
+      let old = self.generation(previous)
+      self.modals.push(
+        ModalState { key: key, generation: generation, previous: previous, previous_generation: old }
+      )
+      self.set_focus("", true)
+      self.capture_key = ""
+      self.hover_key = ""
+    }
+    self.diagnostics = self.tree.errors
+    self.invalidate("build")
+  }
+
+  /// Play once per event. Completion is delivered by drain() after sampling.
+  pub fn play(mut self, key: String, timeline: Timeline, completion: Option[M]) -> Bool {
+    let i = self.index(key)
+    if i==0 {
+      return false
+    }
+    let n = self.tree.nodes[i]
+    self.tree.nodes[i].animation.play(timeline, self.time, n.resolved, n.current)
+    self.tree.bindings[i].completed = completion
+    self.invalidate("timeline")
+    return true
+  }
+  pub fn drain(mut self) -> List[M] {
+    let messages = self.pending
+    self.pending = []
+    return messages
+  }
+
+  /// Reconcile layout and sample motion at a host timestamp in milliseconds.
+  /// A zero extent suspends the clock. Invalidate when font metrics change.
+  pub fn layout[F: affine + Font](mut self, viewport: Rect, scale: f32, now_ms: f64, font: F) -> Unit {
+    if !(viewport.w>0.0f32 && viewport.h>0.0f32 && scale>0.0f32 && scale.is_finite()) {
+      if self.paused.is_none() {
+        self.paused = Some(now_ms)
+      }
+      self.cache = None
+      self.dirty = true
+      self.demand = Idle
+      return
+    }
+    if let Some(at) = self.paused {
+      self.shift += (now_ms - at).max(0.0)
+      self.paused = None
+    }
+    self.time = now_ms - self.shift
+    if self.scale!=scale || self.viewport!=viewport {
+      self.cause = "viewport"
+    } else if !self.dirty {
+      match self.demand {
+        Idle => return
+        At(t) if now_ms<t => return
+        At(_) => self.cause = "deadline"
+        NextFrame => self.cause = "motion"
+      }
+    }
+    self.cache = None
+    self.scale = scale
+    self.viewport = viewport
+    self.diagnostics = self.tree.errors
+    self.tree.nodes[0].resolved = Resolved.base(self.theme)
+    for i in 1..self.tree.nodes.len() {
+      let n = self.tree.nodes[i]
+      let parent = self.tree.nodes[n.parent].resolved
+      let done = self.tree.nodes[i].resolve(
+        self.theme,
+        parent,
+        n.key==self.hover_key,
+        n.key==self.capture_key,
+        n.key==self.focus_key && self.keyboard,
+        self.time,
+        self.reduced
+      )
+      if done {
+        if let Some(msg) = self.tree.bindings[i].completed {
+          self.pending.push(msg)
+        }
+        self.tree.bindings[i].completed = None
+      }
+    }
+    arrange(mut self.tree.nodes, viewport, scale, font, mut self.diagnostics)
+    if !self.focus_key.is_empty() && !self.eligible(self.index(self.focus_key)) {
+      self.set_focus("", false)
+    }
+    if !self.capture_key.is_empty() && !self.eligible(self.index(self.capture_key)) {
+      self.capture_key = ""
+    }
+    if !self.blurred && self.focus_key.is_empty() && !self.modals.is_empty() {
+      let _ = self.travel(false)
+    }
+    self.dirty = false
+    self.demand = Idle
+    self.caret_on = true
+    if self.selection().is_some() && !self.reduced && self.composing.is_empty() {
+      let tick = ((self.time - self.blink_start).max(0.0) / 500.0).floor()
+      self.caret_on = tick.try_to_int().unwrap_or(0)%2==0
+      self.demand = At(self.shift + self.blink_start + (tick + 1.0) * 500.0)
+    }
+    for i in self.order {
+      let n = self.tree.nodes[i]
+      if !n.visible() {
+        continue
+      }
+      let d: FrameDemand = match n.animation.demand {
+        At(t) => At(t + self.shift)
+        other => other
+      }
+      self.demand = earliest(self.demand, d)
+    }
+  }
+
+  fn path(self, i: Int) -> List[Int] {
+    var chain: List[Int] = []
+    var j = i
+    while j>0 {
+      chain.push(j)
+      if self.tree.nodes[j].role==Role.Modal {
+        break
+      }
+      j = self.tree.nodes[j].parent
+    }
+    return chain
+  }
+  fn pick(self, x: f32, y: f32, visual: Bool) -> Int {
+    if self.paused.is_some() {
+      return 0
+    }
+    for index in 0..self.order.len() {
+      let i = self.order[self.order.len() - 1 - index]
+      let n = self.tree.nodes[i]
+      if !self.scope(i) || !n.hit(x, y) {
+        continue
+      }
+      if !visual && !n.control() && n.role!=Role.Scroll && n.role!=Role.Modal && self.tree.bindings[i].listeners.is_empty() {
+        continue
+      }
+      var clipped = false
+      for j in self.path(i) {
+        let a = self.tree.nodes[j]
+        if a.resolved.mask && !inside(a.rect, a.resolved.radius * a.scale, x, y) {
+          clipped = true
+          break
+        }
+      }
+      if !clipped {
+        return i
+      }
+    }
+    return self.modal()
+  }
+  /// Framebuffer coordinates in the same space as the painted scene.
+  pub fn hit(self, x: f32, y: f32) -> String {
+    return self.tree.nodes[self.pick(x, y, false)].key
+  }
+  pub fn inspect(self, key: String) -> Option[Inspector] {
+    let i = self.index(key)
+    if i==0 {
+      return None
+    }
+    let n = self.tree.nodes[i]
+    let path = self.path(i)
+    var names: List[String] = []
+    for k in 0..path.len() {
+      names.push(self.tree.nodes[path[path.len() - 1 - k]].key)
+    }
+    return Some(
+      Inspector {
+        key: n.key,
+        generation: n.generation,
+        role: n.role,
+        style: n.resolved,
+        bounds: n.rect,
+        clip: n.clip,
+        material: n.material,
+        params: n.current,
+        path: names,
+        cause: self.cause
+      }
+    )
+  }
+  pub fn inspect_at(self, x: f32, y: f32) -> Option[Inspector] {
+    return self.inspect(self.tree.nodes[self.pick(x, y, true)].key)
+  }
+  /// Visible semantics in paint order, restricted to the active modal scope.
+  pub fn semantics(self) -> List[Semantic] {
+    var result: List[Semantic] = []
+    for i in self.order {
+      let n = self.tree.nodes[i]
+      if !self.scope(i) || !n.visible() {
+        continue
+      }
+      let value = match n.role {
+        Slider => "{n.level}"
+        Meter => "{n.current[0]}"
+        Field => n.text
+        _ => ""
+      }
+      let parent = if n.role==Role.Modal {
+        ""
+      } else {
+        self.tree.nodes[n.parent].key
+      }
+      result.push(
+        Semantic {
+          key: n.key,
+          generation: n.generation,
+          parent: parent,
+          role: n.role,
+          name: n.name,
+          value: value,
+          bounds: n.clip,
+          focused: self.focus_key==n.key,
+          disabled: n.resolved.disabled,
+          selected: n.resolved.selected
+        }
+      )
+    }
+    return result
+  }
+  pub fn selection(self) -> Option[Selection] {
+    let n = self.tree.nodes[self.index(self.focus_key)]
+    if n.role!=Role.Field {
+      return None
+    }
+    return Some(
+      Selection { key: n.key, text: n.text, cursor: n.editor.cursor, anchor: n.editor.anchor, limit: n.limit }
+    )
+  }
+  pub fn caret(self) -> Option[Rect] {
+    let n = self.tree.nodes[self.index(self.focus_key)]
+    if n.role!=Role.Field || n.editor.cursor>=n.editor.stops.len() {
+      return None
+    }
+    let position = n.editor.stops[n.editor.cursor] - n.editor.offset
+    let h = px(n.size)
+    return Some(Rect.new(n.rect.x + n.inset() + px(position), n.rect.y + (n.rect.h - h) * 0.5f32, 1.0f32, h))
+  }
+  pub fn preedit(mut self, text: String) -> Unit {
+    if self.selection().is_some() {
+      self.composing = text
+      self.invalidate("preedit")
+    }
+  }
+  fn update_editor(mut self, i: Int, editor: Editor, result: mut Response[M]) -> Unit {
+    let value = editor.value
+    if self.tree.nodes[i].text!=value {
+      if let Some(change) = self.tree.bindings[i].edited {
+        result.messages.push(change(value))
+      }
+    }
+    self.blink_start = self.time
+    self.tree.nodes[i].editor = editor
+    self.tree.nodes[i].text = value
+    result.consumed = true
+    self.invalidate("field")
+  }
+  /// Apply a complete single-line edit supplied by the host's clipboard or IME.
+  pub fn edit(mut self, text: String, cursor: Int, anchor: Int) -> Response[M] {
+    var result: Response[M] = Response.new()
+    let i = self.index(self.focus_key)
+    let n = self.tree.nodes[i]
+    if n.role==Role.Field && text.len()<=n.limit {
+      var editor = Editor.new(text)
+      editor.anchor = anchor.clamp(0, text.len())
+      editor.cursor = cursor.clamp(0, text.len())
+      self.composing = ""
+      self.update_editor(i, editor, mut result)
+    }
+    return result
+  }
+  /// Invoke an accessible action on an enabled, visible control.
+  pub fn activate(mut self, key: String) -> Response[M] {
+    var result: Response[M] = Response.new()
+    let i = self.index(key)
+    if self.eligible(i) {
+      if let Some(message) = self.tree.bindings[i].clicked {
+        result.messages.push(message)
+        result.consumed = true
+        self.set_focus(key, true)
+      }
+    }
+    return result
+  }
+}
+
+fn key_id(key: Key) -> Int {
+  return match key {
+    Next => 0
+    Previous => 0
+    Left(_) => 1
+    Right(_) => 2
+    Home(_) => 3
+    End(_) => 4
+    Activate => 5
+    SelectAll => 6
+    Backspace => 7
+    Delete => 8
+  }
+}
+
+fn held(keys: List[Key], key: Key) -> Int {
+  for i in 0..keys.len() {
+    if key_id(keys[i])==key_id(key) {
+      return i
+    }
+  }
+  return -1
+}
+
+impl[M] Surface[M] {
+  fn deliver(self, i: Int, phase: Phase, trigger: Trigger, result: mut Response[M]) -> Unit {
+    if result.stopped || self.tree.nodes[i].resolved.disabled {
+      return
+    }
+    for handler in self.tree.bindings[i].listeners {
+      if handler.phase!=phase || handler.trigger!=trigger {
+        continue
+      }
+      result.messages.push(handler.message)
+      result.consumed = result.consumed || handler.policy.consume
+      result.prevented = result.prevented || handler.policy.prevent
+      result.stopped = handler.policy.stop
+      if result.stopped {
+        return
+      }
+    }
+  }
+  fn route(self, i: Int, trigger: Trigger, result: mut Response[M]) -> Unit {
+    if i==0 {
+      return
+    }
+    let path = self.path(i)
+    for k in 1..path.len() {
+      self.deliver(path[path.len() - k], Phase.Capture, trigger, mut result)
+    }
+    self.deliver(i, Phase.Target, trigger, mut result)
+    for k in 1..path.len() {
+      self.deliver(path[k], Phase.Bubble, trigger, mut result)
+    }
+  }
+  fn level(mut self, i: Int, value: f32, result: mut Response[M]) -> Unit {
+    let v = value.clamp(0.0f32, 1.0f32)
+    if let Some(change) = self.tree.bindings[i].changed {
+      if v!=self.tree.nodes[i].level {
+        self.tree.nodes[i].level = v
+        result.messages.push(change(v))
+        self.invalidate("slider")
+      }
+    }
+    result.consumed = true
+  }
+  fn drag(mut self, i: Int, x: f32, extend: Bool, result: mut Response[M]) -> Unit {
+    let n = self.tree.nodes[i]
+    let inset = n.inset()
+    let local = x - n.rect.x - inset
+    if n.role==Role.Slider {
+      self.level(i, local / (n.rect.w - 2.0f32 * inset).max(1.0f32), mut result)
+    } else if n.role==Role.Field {
+      var editor = n.editor
+      let target = round(local) + editor.offset
+      var nearest = 0
+      var distance = 100000000
+      for k in 0..editor.stops.len() {
+        let d = (editor.stops[k] - target).abs()
+        if d<distance {
+          nearest = k
+          distance = d
+        }
+      }
+      editor.cursor = nearest
+      if !extend {
+        editor.anchor = nearest
+      }
+      self.update_editor(i, editor, mut result)
+    }
+  }
+  fn pointer(mut self, kind: Pointer, x: f32, y: f32, result: mut Response[M]) -> Unit {
+    let hit = self.pick(x, y, false)
+    let pressed = self.index(self.capture_key)
+    let target = if pressed>0 && kind!=Pointer.Down {
+      pressed
+    } else {
+      hit
+    }
+    let hovered = self.tree.nodes[hit].key
+    if hovered!=self.hover_key {
+      self.hover_key = hovered
+      self.invalidate("hover")
+    }
+    if kind!=Pointer.Down && self.pointer_owner<0 {
+      if kind==Pointer.Up {
+        self.pointer_owner = 0
+      }
+      result.consumed = false
+      return
+    }
+    if self.pointer_owner>0 {
+      result.consumed = true
+    }
+    if kind==Pointer.Up && self.pointer_owner==0 {
+      return
+    }
+    let trigger: Trigger = match kind {
+      Down => Trigger.Down
+      Up => Trigger.Up
+      Move => Trigger.Move
+    }
+    if kind==Pointer.Up && pressed==0 && self.pointer_owner>0 {
+      self.pointer_owner = 0
+      return
+    }
+    self.route(target, trigger, mut result)
+    if !result.prevented {
+      if self.eligible(target) {
+        result.consumed = true
+      }
+      match kind {
+        Down => {
+          if self.eligible(hit) {
+            self.capture_key = hovered
+            self.set_focus(hovered, false)
+            self.drag(hit, x, false, mut result)
+          } else {
+            self.set_focus("", false)
+          }
+        }
+        Move => {
+          if pressed>0 {
+            self.drag(pressed, x, true, mut result)
+          }
+        }
+        Up => {
+          if pressed>0 {
+            self.drag(pressed, x, true, mut result)
+            if pressed==hit {
+              if let Some(msg) = self.tree.bindings[pressed].clicked {
+                result.messages.push(msg)
+              }
+            }
+          }
+        }
+      }
+    }
+    if kind==Pointer.Down {
+      self.pointer_owner = if result.consumed {
+        1
+      } else {
+        -1
+      }
+    }
+    if kind==Pointer.Up {
+      self.capture_key = ""
+      self.pointer_owner = 0
+      self.invalidate("release")
+    }
+  }
+  fn press(mut self, key: Key, result: mut Response[M]) -> Unit {
+    let i = self.index(self.focus_key)
+    let n = self.tree.nodes[i]
+    if !self.composing.is_empty() {
+      result.consumed = true
+      return
+    }
+    self.route(if i>0 {
+      i
+    } else {
+      self.modal()
+    }, Trigger.KeyPress(key), mut result)
+    if result.prevented {
+      return
+    }
+    if key==Key.Next || key==Key.Previous {
+      let moved = self.travel(key==Key.Previous)
+      result.consumed = result.consumed || moved
+    } else if i>0 {
+      if key==Key.Activate {
+        if let Some(action) = self.tree.bindings[i].clicked {
+          if held(self.keys, key)<0 {
+            result.messages.push(action)
+          }
+          result.consumed = true
+        } else if n.role==Role.Field {
+          result.consumed = true
+        }
+      } else if n.role==Role.Field {
+        var editor = n.editor
+        editor.key(key)
+        self.update_editor(i, editor, mut result)
+      } else if n.role==Role.Slider {
+        let value = match key {
+          Left(_) => n.level - 0.05f32
+          Right(_) => n.level + 0.05f32
+          Home(_) => 0.0f32
+          End(_) => 1.0f32
+          _ => n.level
+        }
+        self.level(i, value, mut result)
+      }
+    }
+  }
+
+  /// Route one event against the last layout. Apply returned messages only
+  /// after this call, then rebuild and lay out before routing the next event.
+  pub fn dispatch(mut self, event: Event) -> Response[M] {
+    var result: Response[M] = Response.new()
+    result.consumed = !self.modals.is_empty()
+    if event!=Event.Blur && event!=Event.Cancel {
+      self.blurred = false
+    }
+    match event {
+      Pointer(kind, x, y) => self.pointer(kind, x, y, mut result)
+      Wheel(x, y, delta) => {
+        let target = self.pick(x, y, false)
+        self.route(target, Trigger.Scroll, mut result)
+        if !result.prevented {
+          for i in self.path(target) {
+            let n = self.tree.nodes[i]
+            if n.role==Role.Scroll && !n.resolved.disabled && delta.is_finite() {
+              let offset = (n.offset + delta).clamp(0.0f32, n.maximum)
+              if offset!=n.offset {
+                self.tree.nodes[i].offset = offset
+                result.rebuild = n.virtual_height>0.0f32
+                result.consumed = true
+                self.invalidate("scroll")
+                break
+              }
+            }
+          }
+        }
+      }
+      Press(key) => {
+        if held(self.game_keys, key)>=0 {
+          result.consumed = false
+        } else {
+          self.press(key, mut result)
+          if held(self.keys, key)>=0 {
+            result.consumed = true
+          } else if result.consumed {
+            self.keys.push(key)
+          } else {
+            self.game_keys.push(key)
+          }
+        }
+      }
+      Release(key) => {
+        let game = held(self.game_keys, key)
+        let ui = held(self.keys, key)
+        if game>=0 {
+          let _ = self.game_keys.remove(game)
+          result.consumed = false
+        }
+        if ui>=0 {
+          let _ = self.keys.remove(ui)
+          self.route(self.index(self.focus_key), Trigger.KeyRelease(key), mut result)
+          result.consumed = true
+        }
+      }
+      Text(text) => {
+        let i = self.index(self.focus_key)
+        let n = self.tree.nodes[i]
+        self.route(i, Trigger.Commit, mut result)
+        if !result.prevented && n.role==Role.Field {
+          var editor = n.editor
+          editor.insert(text, n.limit)
+          self.composing = ""
+          self.update_editor(i, editor, mut result)
+        }
+      }
+      Escape => {
+        if !self.composing.is_empty() {
+          self.composing = ""
+          self.invalidate("preedit")
+          result.consumed = true
+        } else {
+          let i = self.index(self.focus_key)
+          self.route(
+            if i>0 {
+              i
+            } else {
+              self.modal()
+            },
+            Trigger.Escape,
+            mut result
+          )
+          if !result.prevented && i>0 && self.modals.is_empty() {
+            self.set_focus("", false)
+            result.consumed = true
+          }
+        }
+      }
+      Blur | Cancel => {
+        self.blurred = true
+        result.consumed = result.consumed || self.pointer_owner>0 || !self.focus_key.is_empty()
+        self.set_focus("", false)
+        self.hover_key = ""
+        self.capture_key = ""
+        self.keys.clear()
+        self.game_keys.clear()
+        self.pointer_owner = 0
+      }
+    }
+    return result
+  }
+}
+
+impl[M] Surface[M] {
+  /// Append the current tree in painter order. Modal roots come last.
+  pub fn paint[F: affine + Font](self, scene: mut Scene, font: F) -> Unit {
+    if self.paused.is_some() {
+      return
+    }
+    paint_tree(
+      self.tree.nodes,
+      self.order,
+      self.viewport,
+      self.focus_key,
+      self.keyboard,
+      self.composing,
+      self.caret_on,
+      mut scene,
+      font
+    )
+  }
+}
+
+impl[M] Surface[M] {
+  /// Cache a self-contained scene. Call invalidate("font") on font or atlas changes.
+  pub fn snapshot[F: affine + Font](mut self, width: Int, height: Int, font: F) -> Scene {
+    if let Some(cache) = self.cache {
+      if cache.width==width && cache.height==height {
+        return cache
+      }
+    }
+    var scene = Scene.new(width, height)
+    self.paint(mut scene, font)
+    self.cache = Some(scene)
+    return scene
+  }
+}
+
+impl[M] Surface[M] {
+  /// Append a diagnostic overlay without registering any new hit targets.
+  pub fn paint_inspector[F: affine + Font](self, x: f32, y: f32, scene: mut Scene, font: F) -> Bool {
+    let Some(info) = self.inspect_at(x, y) else {
+      return false
+    }
+    let s = info.style
+    let r = info.bounds
+    let t = Theme.dark()
+    var outline = Primitive.new(r, clear())
+    outline.border = t.accent
+    outline.stroke = (2.0f32 * self.scale).max(1.0f32)
+    outline.radius = s.radius * self.tree.nodes[self.index(info.key)].scale
+    scene.add(outline)
+    let target = self.hit(x, y)
+    let lines = [
+      "{info.key}  #{info.generation}",
+      "Hit  {target}",
+      "Bounds  {r.x:.0f}, {r.y:.0f}   {r.w:.0f} × {r.h:.0f}",
+      "Padding  {s.pad_x:.1f} × {s.pad_y:.1f}   radius {s.radius:.1f}",
+      "Size  {s.size:.1f}   alpha {s.opacity:.2f}   scale {s.scale:.2f}",
+      "Material  {info.material}   redraw  {info.cause}",
+    ]
+    let size = round(13.0f32 * self.scale).max(1)
+    let pad = (size / 2).max(1)
+    var w = 0
+    var h = 0
+    for line in lines {
+      w = w.max(font.width(line, size))
+      h += font.height(line, size)
+    }
+    let width = (w + pad * 2).min(scene.width)
+    let height = (h + pad * 2).min(scene.height)
+    let left = if x<px(scene.width) * 0.5f32 {
+      scene.width - width
+    } else {
+      0
+    }
+    let box = Rect.new(px(left), 0.0f32, px(width), px(height))
+    scene.push_clip(box)
+    scene.fill(box, t.panel)
+    var top = pad
+    for line in lines {
+      font.text(mut scene, line, left + pad, top + font.baseline(line, size), size, t.ink)
+      top += font.height(line, size)
+    }
+    scene.pop_clip()
+    return true
+  }
+}

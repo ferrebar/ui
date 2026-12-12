@@ -1,0 +1,27 @@
+version = 1
+root = "."
+
+[[packages]]
+source = "."
+name = "components"
+version = "0.1.0"
+fingerprint = "fnv1a64:276085c18c64f0de"
+
+[packages.dependencies]
+draw = "../../../draw"
+ui = "../.."
+
+[[packages]]
+source = "../.."
+name = "ui"
+version = "0.1.0"
+fingerprint = "fnv1a64:c3e1bb74dd8f3d32"
+
+[packages.dependencies]
+draw = "../../../draw"
+
+[[packages]]
+source = "../../../draw"
+name = "draw"
+version = "0.1.0"
+fingerprint = "fnv1a64:7683fe379a39154f"

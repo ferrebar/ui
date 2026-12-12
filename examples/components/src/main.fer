@@ -1,0 +1,136 @@
+// CPU-only workloads. One fake glyph per line of text. No uploads or GPU work.
+use std.env.Env
+use draw.{Color, Rect}
+use ui.scene.{Scene, Span, Font}
+use ui.style.Style
+use ui.view.{View, Surface, Event}
+use ui.motion.FrameDemand
+
+struct Metrics {
+}
+fn f(x: Int) -> f32 {
+  return x.to_f64().to_f32()
+}
+impl Font for Metrics {
+  fn caret(self, text: String, size: Int, at: Int) -> Int {
+    return at * size / 2
+  }
+  fn hit(self, text: String, size: Int, x: Int) -> Int {
+    return ((2 * x + size / 2) / size).clamp(0, text.len())
+  }
+  fn selection(self, text: String, size: Int, start: Int, end: Int) -> List[Span] {
+    return [Span { x: start * size / 2, width: (end - start) * size / 2 }]
+  }
+  fn baseline(self, text: String, size: Int) -> Int {
+    return size * 3 / 4
+  }
+  fn height(self, text: String, size: Int) -> Int {
+    return size
+  }
+  fn width(self, text: String, size: Int) -> Int {
+    return text.len() * size / 2
+  }
+  fn text(self, scene: mut Scene, text: String, x: Int, baseline: Int, size: Int, color: Color) -> Unit {
+    scene.glyph(
+      1,
+      Rect.new(f(x), f(baseline - size * 3 / 4), f(self.width(text, size)), f(size)),
+      Rect.full_uv(),
+      color
+    )
+  }
+}
+
+type Msg = | Toggle | Set(value: f32) | Choose(row: Int)
+fn set(value: f32) -> Msg {
+  return Set(value)
+}
+
+fn mixer(cx: mut View[Msg]) -> Unit {
+  cx.column("panel", Style.new().width(320).pad(20).gap(12))
+  cx.label("Music", Style.new())
+  cx.meter("meter", 0.7f32, Style.new().height(64))
+  cx.slider("level", 0.7f32, set, Style.new())
+  cx.button("mute", "Mute", Msg.Toggle, Style.new())
+  cx.end()
+}
+
+fn controls(cx: mut View[Msg]) -> Unit {
+  for row in 0..40 {
+    cx.row("row-{row}", Style.new().height(26))
+    for col in 0..25 {
+      let id = row * 25 + col
+      cx.button("{col}", "{id}", Msg.Choose(id), Style.new().grow(1).pad(2))
+    }
+    cx.end()
+  }
+}
+
+fn rows(cx: mut View[Msg]) -> Unit {
+  let range = cx.virtual_list("records", 100000, 30, 1080, 2, Style.new())
+  for id in range.first..range.end {
+    cx.button("{id}", "Track {id}", Msg.Choose(id), Style.new().height(30))
+  }
+  cx.end()
+}
+
+fn meters(cx: mut View[Msg], tick: Int) -> Unit {
+  for row in 0..20 {
+    cx.row("row-{row}", Style.new().height(50))
+    for col in 0..10 {
+      let level = f((row * 10 + col + tick)%100) / 100.0f32
+      cx.meter("{col}", level, Style.new().grow(1))
+    }
+    cx.end()
+  }
+}
+
+fn timing(samples: List[Int]) -> String {
+  let ordered = samples.sorted()
+  let p50 = ordered[ordered.len() / 2].to_f64() / 1000.0
+  let p95 = ordered[(ordered.len() * 95 + 99) / 100 - 1].to_f64() / 1000.0
+  return "{p50:.1f}/{p95:.1f}"
+}
+
+fn run(env: Env, name: String) -> Unit {
+  let viewport = Rect.new(0.0f32, 0.0f32, 1920.0f32, 1080.0f32)
+  var ui: Surface[Msg] = Surface.new()
+  var builds: List[Int] = []
+  var layouts: List[Int] = []
+  var paints: List[Int] = []
+  var count = 0
+  for tick in 0..35 {
+    if name=="virtual" && tick>0 {
+      let _ = ui.dispatch(Event.Wheel(10.0f32, 20.0f32, 90.0f32))
+    }
+    let start = env.clock.now()
+    var cx = ui.view()
+    match name {
+      "panel" => mixer(mut cx)
+      "controls" => controls(mut cx)
+      "virtual" => rows(mut cx)
+      _ => meters(mut cx, tick)
+    }
+    ui.build(cx)
+    let built = env.clock.since(start).as_nanoseconds()
+    ui.layout(viewport, 1.0f32, tick.to_f64() * 16.0, Metrics {})
+    let laid_out = env.clock.since(start).as_nanoseconds()
+    let scene = ui.snapshot(1920, 1080, Metrics {})
+    let painted = env.clock.since(start).as_nanoseconds()
+    count = scene.items.len()
+    if tick>=5 {
+      builds.push(built)
+      layouts.push(laid_out - built)
+      paints.push(painted - laid_out)
+    }
+  }
+  let idle = ui.demand()==FrameDemand.Idle
+  env.console.print("{name}  {timing(builds)}  {timing(layouts)}  {timing(paints)}  {count}  {idle}")
+}
+
+fn main(env: Env) -> Unit {
+  env.console.print("CPU microseconds median/p95, 1920x1080 at 1x, 30 samples")
+  env.console.print("case  build  layout  paint  primitives  idle")
+  for name in ["panel", "controls", "virtual", "meters"] {
+    run(env, name)
+  }
+}

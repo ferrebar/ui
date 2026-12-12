@@ -1,0 +1,605 @@
+use draw.{Color, Rect}
+use pkg.Pointer
+use pkg.edit.Key
+use pkg.scene.{Font, Scene, Span, Kind}
+use pkg.view.{Event, View, Surface, Role, Phase, Trigger, Policy, Inspector, Element}
+use pkg.style.{Style, Length, Align, Theme, Resolved}
+use pkg.motion.{Motion, Property, Track, Timeline, FrameDemand}
+
+struct Fake {
+}
+impl Font for Fake {
+  fn caret(self, text: String, size: Int, at: Int) -> Int {
+    return at * size / 2
+  }
+  fn hit(self, text: String, size: Int, x: Int) -> Int {
+    return ((2 * x + size / 2) / size).clamp(0, text.len())
+  }
+  fn selection(self, text: String, size: Int, start: Int, end: Int) -> List[Span] {
+    return [Span { x: start * size / 2, width: (end - start) * size / 2 }]
+  }
+  fn baseline(self, text: String, size: Int) -> Int {
+    return size * 3 / 4
+  }
+  fn height(self, text: String, size: Int) -> Int {
+    return size
+  }
+  fn width(self, text: String, size: Int) -> Int {
+    return text.len() * size / 2
+  }
+  fn text(self, scene: mut Scene, text: String, x: Int, baseline: Int, size: Int, color: Color) -> Unit {
+    scene.glyph(1, rect(x, baseline - size * 3 / 4, text.len() * size / 2, size), Rect.full_uv(), color)
+  }
+}
+
+fn f(n: Int) -> f32 {
+  return n.to_f64().to_f32()
+}
+fn rect(x: Int, y: Int, w: Int, h: Int) -> Rect {
+  return Rect.new(f(x), f(y), f(w), f(h))
+}
+fn near(a: f32, b: f32) -> Bool {
+  return (a - b).abs()<0.001f32
+}
+
+#[derive(Eq)]
+type Msg = | Set(value: f32) | Toggle | Edit(value: String) | Notify(code: Int)
+fn level(v: f32) -> Msg {
+  return Set(v)
+}
+fn edit(text: String) -> Msg {
+  return Edit(text)
+}
+fn base() -> Style {
+  return Style.new()
+}
+fn at(ui: Surface[Msg], path: String) -> Inspector {
+  return ui.inspect(path).expect_some("node")
+}
+fn tick(ui: mut Surface[Msg], ms: Int) -> Unit {
+  ui.layout(rect(0, 0, 320, 240), 1.0f32, ms.to_f64(), Fake {})
+}
+fn ptr(kind: Pointer, x: Int, y: Int) -> Event {
+  return Event.Pointer(kind, f(x), f(y))
+}
+
+fn mixer(value: f32) -> View[Msg] {
+  var cx: View[Msg] = View.new()
+  cx.column("mixer", base().fill().pad(20).gap(10).surface(Theme.dark().panel))
+  cx.label("Music", base().height(20))
+  cx.meter("meter", value, base().height(40))
+  cx.slider("volume", value, level, base().height(30))
+  cx.button("mute", "Mute", Msg.Toggle, base().radius(8).height(40))
+  cx.field("name", "Radio", 12, edit, base().height(34))
+  cx.end()
+  return cx
+}
+
+#[test("one typed mixer paints and routes pointer, keyboard and field changes")]
+fn mixer_flow() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(mixer(0.7f32))
+  tick(mut ui, 0)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  expect.equal(ui.diagnostics().is_empty(), true)
+  expect.equal(at(ui, "/mixer/volume").bounds, rect(20, 100, 280, 30))
+  expect.equal(ui.dispatch(ptr(Pointer.Down, 160, 120)).messages, [Msg.Set(0.5f32)])
+  expect.equal(ui.captured(), "/mixer/volume")
+  expect.equal(ui.dispatch(ptr(Pointer.Move, 900, 340)).messages, [Msg.Set(1.0f32)])
+  expect.equal(ui.dispatch(ptr(Pointer.Up, 900, 340)).consumed, true)
+  expect.equal(ui.captured(), "")
+  expect.equal(ui.dispatch(Event.Press(Key.Next)).consumed, true)
+  expect.equal(ui.dispatch(Event.Release(Key.Next)).consumed, true)
+  expect.equal(ui.focused(), "/mixer/mute")
+  expect.equal(ui.dispatch(Event.Press(Key.Activate)).messages, [Msg.Toggle])
+  expect.equal(ui.dispatch(Event.Release(Key.Activate)).consumed, true)
+  expect.equal(ui.focus("/mixer/name"), true)
+  expect.equal(ui.dispatch(Event.Press(Key.SelectAll)).consumed, true)
+  expect.equal(ui.dispatch(Event.Text("ёж")).messages, [Msg.Edit("ёж")])
+  tick(mut ui, 10)
+  expect.equal(ui.caret().is_some(), true)
+  expect.equal(ui.selection().expect_some("active").cursor, 2)
+  let nodes = ui.semantics()
+  expect.equal(nodes.len(), 6)
+  expect.equal(nodes[^1].focused, true)
+  expect.equal(nodes[^1].value, "ёж")
+  var scene = Scene.new(320, 240)
+  ui.paint(mut scene, Fake {})
+  expect.equal(scene.balanced(), true)
+  expect.equal(scene.items[2].kind, Kind.Material)
+  expect.equal(scene.items[2].params, [0.7f32])
+}
+
+fn rows(keys: List[String]) -> View[Msg] {
+  var cx: View[Msg] = View.new()
+  cx.column("root", base().fill())
+  for key in keys {
+    cx.row(key, base().height(40))
+    cx.button("same", key, Msg.Toggle, base().width(70).height(40))
+    cx.end()
+  }
+  cx.end()
+  return cx
+}
+
+#[test("stable scoped keys survive reorder, disappearance retires capture, focus and generation")]
+fn stable() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(rows(["a", "b"]))
+  tick(mut ui, 0)
+  let path = "/root/b/same"
+  let old = ui.generation(path)
+  expect.equal(ui.dispatch(ptr(Pointer.Down, 25, 55)).consumed, true)
+  ui.build(rows(["b", "a"]))
+  tick(mut ui, 1)
+  expect.equal(ui.focused(), path)
+  expect.equal(ui.generation(path), old)
+  expect.equal(ui.dispatch(ptr(Pointer.Up, 25, 10)).messages, [Msg.Toggle])
+  let _ = ui.dispatch(ptr(Pointer.Down, 25, 15))
+  ui.build(rows(["a"]))
+  tick(mut ui, 2)
+  expect.equal(ui.captured(), "")
+  expect.equal(ui.focused(), "")
+  ui.build(rows(["b", "a"]))
+  tick(mut ui, 3)
+  expect.equal(ui.generation(path)>old, true)
+  let release = ui.dispatch(ptr(Pointer.Up, 25, 15))
+  expect.equal(release.consumed, true)
+  expect.equal(release.messages.is_empty(), true)
+  ui.build(rows(["a", "a"]))
+  tick(mut ui, 4)
+  expect.equal(ui.diagnostics().is_empty(), false)
+}
+
+#[
+  test("modal opened by a press cancels the drag, blocks empty space and restores focus on dismissal"),
+]
+fn modal() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  var cx: View[Msg] = View.new()
+  cx.button("open", "Open", Msg.Toggle, base().width(100).height(35))
+  cx.listen(Phase.Target, Trigger.Down, Msg.Notify(1), Policy.observe())
+  ui.build(cx)
+  tick(mut ui, 0)
+  expect.equal(ui.dispatch(ptr(Pointer.Down, 20, 20)).messages, [Msg.Notify(1)])
+  var opened = cx
+  opened.modal("modal", base().center())
+  opened.listen(Phase.Bubble, Trigger.Escape, Msg.Notify(2), Policy.handle())
+  opened.button("close", "Close", Msg.Notify(3), base().width(80).height(40))
+  opened.end()
+  opened.button("late", "after modal", Msg.Toggle, base().height(120))
+  ui.build(opened)
+  tick(mut ui, 1)
+  expect.equal(ui.focused(), "/modal/close")
+  expect.equal(ui.dispatch(ptr(Pointer.Up, 160, 120)).messages.is_empty(), true)
+  expect.equal(ui.dispatch(ptr(Pointer.Down, 240, 60)).consumed, true)
+  expect.equal(ui.dispatch(ptr(Pointer.Up, 240, 60)).consumed, true)
+  expect.equal(ui.activate("/open").messages.is_empty(), true)
+  expect.equal(ui.semantics().len(), 2)
+  expect.equal(ui.hit(160.0f32, 120.0f32), "/modal/close")
+  tick(mut ui, 2)
+  expect.equal(ui.dispatch(Event.Escape).messages, [Msg.Notify(2)])
+  ui.build(cx)
+  tick(mut ui, 3)
+  expect.equal(ui.focused(), "/open")
+}
+
+#[test("capture target bubble policy, disabled controls, and paired presses across game ownership")]
+fn routing() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  var cx: View[Msg] = View.new()
+  cx.column("scope", base().fill())
+  cx.listen(Phase.Capture, Trigger.Up, Msg.Notify(1), Policy.observe())
+  cx.listen(Phase.Bubble, Trigger.Up, Msg.Notify(3), Policy.handle())
+  cx.button("action", "Action", Msg.Toggle, base().height(40))
+  cx.listen(Phase.Target, Trigger.Up, Msg.Notify(2), Policy.observe())
+  cx.button("disabled", "Inactive", Msg.Toggle, base().height(40).disabled(true))
+  cx.end()
+  ui.build(cx)
+  tick(mut ui, 0)
+  expect.equal(ui.focus("/scope/disabled"), false)
+  expect.equal(ui.dispatch(ptr(Pointer.Down, 10, 180)).consumed, false)
+  expect.equal(ui.dispatch(ptr(Pointer.Up, 10, 20)).consumed, false)
+  expect.equal(ui.dispatch(Event.Press(Key.Left(false))).consumed, false)
+  expect.equal(ui.dispatch(ptr(Pointer.Down, 10, 20)).consumed, true)
+  let reply = ui.dispatch(ptr(Pointer.Up, 10, 20))
+  expect.equal(reply.messages, [Msg.Notify(1), Msg.Notify(2), Msg.Notify(3)])
+  expect.equal(reply.prevented && reply.stopped && reply.consumed, true)
+  expect.equal(ui.dispatch(Event.Release(Key.Left(true))).consumed, false)
+  expect.equal(ui.dispatch(Event.Press(Key.Activate)).consumed, true)
+  let _ = ui.focus("")
+  expect.equal(ui.dispatch(Event.Release(Key.Activate)).consumed, true)
+}
+
+#[test("shared logical edges, rounded corners, translated masks and hit regions at three scales")]
+fn scaled() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  var cx: View[Msg] = View.new()
+  cx.row("row", base().height(50).width(201).radius(16).mask().translate(4, 6))
+  cx.button("a", "A", Msg.Toggle, base().grow(1).radius(0))
+  cx.button("b", "B", Msg.Toggle, base().grow(1).radius(0))
+  cx.end()
+  cx.button("zero", "Z", Msg.Toggle, base().scale(0.0f32))
+  ui.build(cx)
+  for scale in [1.0f32, 1.5f32, 2.0f32] {
+    ui.layout(rect(11, 27, 500, 350), scale, 0.0, Fake {})
+    let left = at(ui, "/row/a").bounds
+    let right = at(ui, "/row/b").bounds
+    expect.equal(left.x + left.w, right.x)
+    expect.equal(ui.hit(left.x, left.y), "")
+    expect.equal(ui.hit(right.x, right.y + 10.0f32), "/row/b")
+    expect.equal(ui.hit(right.x - 1.0f32, right.y + 10.0f32), "/row/a")
+    expect.equal(ui.focus("/zero"), false)
+    var scene = Scene.new(600, 400)
+    ui.paint(mut scene, Fake {})
+    expect.equal(scene.items[0].masks.len(), 1)
+    expect.equal(scene.items[0].rect, left)
+    expect.equal(scene.items[0].masks[0].radius, 16.0f32 * scale)
+    expect.equal(scene.balanced(), true)
+  }
+}
+
+#[test("interrupt at 70ms, no restart on rebuild, delay, reduced motion and return to idle")]
+fn tween() -> Unit {
+  var track = Track.new(0.0f32)
+  track.retarget(1.0f32, Motion.linear(100), 0.0)
+  track.retarget(0.0f32, Motion.linear(100), 70.0)
+  expect.equal(near(track.sample(70.0).value, 0.7f32), true)
+  expect.equal(near(track.sample(120.0).value, 0.35f32), true)
+  track.retarget(1.0f32, Motion.out(100).delay(50), 200.0)
+  expect.equal(track.sample(210.0).demand, FrameDemand.At(250.0))
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(mixer(0.0f32))
+  tick(mut ui, 0)
+  ui.build(mixer(1.0f32))
+  tick(mut ui, 0)
+  expect.equal(ui.demand(), FrameDemand.NextFrame)
+  tick(mut ui, 70)
+  let sample = at(ui, "/mixer/meter").params[0]
+  expect.equal(sample>0.0f32 && sample<1.0f32, true)
+  ui.build(mixer(0.0f32))
+  tick(mut ui, 70)
+  expect.equal(near(at(ui, "/mixer/meter").params[0], sample), true)
+  ui.build(mixer(0.0f32))
+  tick(mut ui, 250)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  ui.reduce_motion(true)
+  ui.build(mixer(1.0f32))
+  tick(mut ui, 251)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  expect.equal(at(ui, "/mixer/meter").params, [1.0f32])
+}
+
+#[test("spring retarget keeps velocity and converges without integrating missed frames")]
+fn springs() -> Unit {
+  for damping in [0.7f32, 1.0f32, 1.8f32] {
+    var track = Track.new(0.0f32)
+    let motion = Motion.spring(damping, 2.0f32)
+    track.retarget(10.0f32, motion, 0.0)
+    let before = track.sample(70.0)
+    track.retarget(-5.0f32, motion, 70.0)
+    let after = track.sample(70.0)
+    expect.equal(near(after.value, before.value), true)
+    expect.equal(near(after.velocity, before.velocity), true)
+    expect.equal(after.velocity>0.0f32, true)
+    expect.equal(track.sample(10000.0).demand, FrameDemand.Idle)
+    expect.equal(track.sample(10000.0).value, -5.0f32)
+  }
+}
+
+#[test("parallel keyframes, hold deadlines, completion once, cancellation and repeated timelines")]
+fn keyframes() -> Unit {
+  let up = Timeline.once().to(Property.TranslateY, -20.0f32, 100).hold(400).to(Property.TranslateY, 0.0f32, 100)
+  let fade = Timeline.once().to(Property.Opacity, 0.25f32, 100)
+  let together = up.parallel(fade)
+  expect.equal(together.repeat(2).finished(1199.0), false)
+  expect.equal(together.repeat(2).finished(1200.0), true)
+  let key = "/mixer/mute"
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(mixer(0.5f32))
+  tick(mut ui, 0)
+  expect.equal(ui.play(key, together, Some(Msg.Toggle)), true)
+  tick(mut ui, 50)
+  let node = at(ui, key)
+  expect.equal(node.style.ty, -10.0f32)
+  expect.equal(node.style.opacity, 0.625f32)
+  expect.equal(node.bounds.y, 130.0f32)
+  tick(mut ui, 120)
+  expect.equal(ui.demand(), FrameDemand.At(500.0))
+  tick(mut ui, 600)
+  expect.equal(ui.drain(), [Msg.Toggle])
+  tick(mut ui, 601)
+  expect.equal(ui.drain().is_empty(), true)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  let _ = ui.play(key, together, Some(Msg.Notify(42)))
+  ui.build(rows([]))
+  tick(mut ui, 1300)
+  expect.equal(ui.drain().is_empty(), true)
+  ui.build(mixer(0.5f32))
+  tick(mut ui, 1301)
+  let _ = ui.play(key, together.repeat(0), None)
+  tick(mut ui, 1351)
+  expect.equal(at(ui, key).style.ty, -10.0f32)
+  ui.reduce_motion(true)
+  tick(mut ui, 1352)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  expect.equal(at(ui, key).style.ty, 0.0f32)
+}
+
+#[test("suspension rebases animation time and hidden meters do not request frames")]
+fn sleeping() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(mixer(0.0f32))
+  tick(mut ui, 0)
+  ui.build(mixer(1.0f32))
+  tick(mut ui, 0)
+  tick(mut ui, 45)
+  let level = at(ui, "/mixer/meter").params[0]
+  ui.layout(rect(0, 0, 0, 0), 1.0f32, 45.0, Fake {})
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  expect.equal(ui.hit(80.0f32, 115.0f32), "")
+  tick(mut ui, 2045)
+  expect.equal(at(ui, "/mixer/meter").params[0], level)
+  ui.layout(rect(0, 0, 320, 40), 1.0f32, 2060.0, Fake {})
+  expect.equal(ui.demand(), FrameDemand.Idle)
+}
+
+#[test("editing preserves graphemes, transient composition, replacement and selected range")]
+fn editor() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(mixer(0.5f32))
+  tick(mut ui, 0)
+  expect.equal(ui.focus("/mixer/name"), true)
+  expect.equal(ui.edit("ба👋🏽", 3, 2).messages, [Msg.Edit("ба👋🏽")])
+  ui.preedit("я")
+  let _ = ui.dispatch(Event.Press(Key.Next))
+  expect.equal(ui.focused(), "/mixer/name")
+  expect.equal(ui.dispatch(Event.Escape).consumed, true)
+  expect.equal(ui.selection().expect_some("cancel preedit").text, "ба👋🏽")
+  expect.equal(ui.dispatch(Event.Text("р")).messages, [Msg.Edit("бар")])
+  let _ = ui.dispatch(Event.Press(Key.Left(true)))
+  tick(mut ui, 20)
+  let selected = ui.selection().expect_some("selection")
+  expect.equal(selected.cursor, 2)
+  expect.equal(selected.anchor, 3)
+  ui.build(mixer(0.5f32))
+  tick(mut ui, 30)
+  expect.equal(ui.selection().expect_some("external edit").cursor, 5)
+  expect.equal(ui.dispatch(Event.Blur).consumed, true)
+  expect.equal(ui.selection().is_none(), true)
+}
+
+#[test("nested scroll passes its edge to the ancestor and clips both input and paint")]
+fn nested() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  var cx: View[Msg] = View.new()
+  cx.scroll("outer", base().height(100))
+  cx.scroll("inner", base().height(80))
+  cx.button("one", "One", Msg.Toggle, base().height(80))
+  cx.button("two", "Two", Msg.Notify(2), base().height(80))
+  cx.end()
+  cx.button("three", "Three", Msg.Notify(3), base().height(100))
+  cx.end()
+  ui.build(cx)
+  tick(mut ui, 0)
+  expect.equal(ui.hit(15.0f32, 15.0f32), "/outer/inner/one")
+  let wheel = Event.Wheel(15.0f32, 15.0f32, 80.0f32)
+  expect.equal(ui.dispatch(wheel).consumed, true)
+  tick(mut ui, 1)
+  expect.equal(ui.hit(15.0f32, 15.0f32), "/outer/inner/two")
+  expect.equal(ui.dispatch(wheel).consumed, true)
+  tick(mut ui, 2)
+  expect.equal(ui.hit(15.0f32, 15.0f32), "/outer/three")
+  expect.equal(ui.dispatch(wheel).consumed, false)
+  expect.equal(ui.hit(15.0f32, 105.0f32), "")
+}
+
+fn virtual(ui: mut Surface[Msg]) -> Int {
+  var cx = ui.view()
+  let range = cx.virtual_list("rows", 100000, 20, 200, 2, base())
+  for i in range.first..range.end {
+    cx.field("{i}", "row", 12, edit, base().height(20).selected(i==200))
+  }
+  cx.end()
+  ui.build(cx)
+  tick(mut ui, 0)
+  return range.end - range.first
+}
+
+#[test("100000 rows build only visible content plus overscan and cancel evicted editing")]
+fn virtualization() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  expect.equal(virtual(mut ui), 12)
+  expect.equal(ui.focus("/rows/0"), true)
+  let reply = ui.dispatch(Event.Wheel(20.0f32, 30.0f32, 4000.0f32))
+  expect.equal(reply.rebuild, true)
+  expect.equal(virtual(mut ui), 14)
+  expect.equal(ui.hit(10.0f32, 8.0f32), "/rows/200")
+  expect.equal(at(ui, "/rows/200").style.selected, true)
+  expect.equal(ui.focused(), "")
+  expect.equal(ui.selection().is_none(), true)
+  expect.equal(ui.generation("/rows/0"), 0)
+}
+
+#[test("hover and pressed styles transition and keyboard focus has a separate ring")]
+fn visual_states() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  var cx: View[Msg] = View.new()
+  let t = Theme.light()
+  ui.theme(t)
+  let s = base().height(50).hover(base().lift(6)).pressed(base().lift(2)).transition(Property.TranslateY, Motion.linear(100))
+  cx.button("b", "B", Msg.Toggle, s)
+  cx.button("d", "D", Msg.Toggle, s.disabled(true).on_disabled(base().ink(t.accent)))
+  ui.build(cx)
+  tick(mut ui, 0)
+  let _ = ui.dispatch(ptr(Pointer.Move, 10, 20))
+  tick(mut ui, 0)
+  tick(mut ui, 50)
+  expect.equal(at(ui, "/b").style.ty, -3.0f32)
+  let _ = ui.dispatch(ptr(Pointer.Down, 10, 20))
+  tick(mut ui, 50)
+  tick(mut ui, 150)
+  expect.equal(at(ui, "/b").style.ty, -2.0f32)
+  let _ = ui.dispatch(ptr(Pointer.Up, 10, 20))
+  let _ = ui.dispatch(ptr(Pointer.Move, 10, 60))
+  tick(mut ui, 160)
+  tick(mut ui, 260)
+  expect.equal(at(ui, "/d").style.ty, 0.0f32)
+  expect.equal(at(ui, "/d").style.ink, t.accent)
+  expect.equal(ui.focus("/b"), true)
+  tick(mut ui, 300)
+  var scene = Scene.new(320, 240)
+  ui.paint(mut scene, Fake {})
+  expect.equal(scene.items[2].stroke>0.0f32, true)
+  expect.equal(ui.theme_revision(), 1)
+}
+
+#[
+  test(
+    "mixed grow caps redistribute remaining space; wrapping and baseline alignment use finalized widths"
+  ),
+]
+fn measure_layout() -> Unit {
+  var cx: View[Msg] = View.new()
+  cx.row("limits", base().width(300).height(50))
+  cx.button("a", "A", Msg.Toggle, base().grow(1).min_width(160))
+  cx.button("b", "B", Msg.Toggle, base().grow(1).max_width(10))
+  cx.end()
+  cx.row("text", base().height(50).align(Align.Baseline))
+  cx.keyed_label("small", "small", base().font(12))
+  cx.keyed_label("big", "big", base().font(24))
+  cx.end()
+  cx.keyed_label("wrapped", "abcdefgh", base().wrap().width(32).size(16))
+  cx.stack("overlay", base().width(160).height(60))
+  cx.keyed_label("relative", "abc", base().w(Length.Fraction(0.75f32)).height(20))
+  cx.button("absolute", "X", Msg.Toggle, base().absolute(25, 5).width(40).height(25))
+  cx.end()
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(cx)
+  tick(mut ui, 0)
+  expect.equal(at(ui, "/limits/a").bounds.w, 290.0f32)
+  expect.equal(at(ui, "/limits/b").bounds.w, 10.0f32)
+  expect.equal(at(ui, "/text/small").bounds.y + 9.0f32, at(ui, "/text/big").bounds.y + 18.0f32)
+  expect.equal(at(ui, "/wrapped").bounds.h, 32.0f32)
+  expect.equal(at(ui, "/overlay/relative").bounds.w, 120.0f32)
+  expect.equal(at(ui, "/overlay/absolute").bounds, rect(25, 137, 40, 25))
+}
+
+#[
+  test(
+    "idle snapshots are reusable, invalidation refreshes, caret requests deadlines and blur stops them"
+  ),
+]
+fn cache() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(mixer(0.2f32))
+  tick(mut ui, 0)
+  var first = ui.snapshot(320, 240, Fake {})
+  let count = first.items.len()
+  first.items.clear()
+  tick(mut ui, 500)
+  expect.equal(ui.snapshot(320, 240, Fake {}).items.len(), count)
+  ui.invalidate("font")
+  expect.equal(ui.demand(), FrameDemand.NextFrame)
+  tick(mut ui, 501)
+  expect.equal(at(ui, "/mixer").cause, "font")
+  expect.equal(ui.focus("/mixer/name"), true)
+  tick(mut ui, 501)
+  expect.equal(ui.demand(), FrameDemand.At(1001.0))
+  let lit = ui.snapshot(320, 240, Fake {}).items.len()
+  tick(mut ui, 1001)
+  expect.equal(ui.snapshot(320, 240, Fake {}).items.len(), lit - 1)
+  expect.equal(ui.demand(), FrameDemand.At(1501.0))
+  let _ = ui.dispatch(Event.Blur)
+  tick(mut ui, 1010)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+}
+
+fn measure_element(_width: f32) -> Rect {
+  return rect(0, 0, 90, 22)
+}
+fn pick_element(r: Rect, x: f32, _y: f32) -> Bool {
+  return x<r.x + r.w * 0.5f32
+}
+fn paint_element(scene: mut Scene, r: Rect, s: Resolved) -> Unit {
+  scene.fill(r, s.accent)
+}
+
+#[test("a custom element participates in measurement, transformed picking, painting and semantics")]
+fn custom() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  var cx: View[Msg] = View.new()
+  let element = Element { measure: measure_element, hit: pick_element, paint: paint_element }
+  cx.element("leaf", element, base().w(Length.Fit).scale(2.0f32).translate(50, 12).opacity(0.5f32))
+  cx.name("meter controls")
+  cx.on_click(Msg.Toggle)
+  ui.build(cx)
+  tick(mut ui, 0)
+  expect.equal(at(ui, "/leaf").bounds, rect(5, 1, 180, 44))
+  expect.equal(ui.hit(30.0f32, 20.0f32), "/leaf")
+  expect.equal(ui.hit(160.0f32, 20.0f32), "")
+  expect.equal(ui.semantics()[0].name, "meter controls")
+  expect.equal(ui.activate("/leaf").messages, [Msg.Toggle])
+  let scene = ui.snapshot(320, 240, Fake {})
+  expect.equal(scene.items[0].kind, Kind.BeginLayer)
+  expect.equal(scene.items[0].opacity, 0.5f32)
+  expect.equal(scene.items[^1].kind, Kind.EndLayer)
+  expect.equal(scene.balanced(), true)
+}
+
+#[test("color tweens operate per linear channel, material parameters share the same sampled clock")]
+fn colors() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  for value in [0.0f32, 1.0f32] {
+    var cx: View[Msg] = View.new()
+    let color = Color.rgba(value, 1.0f32 - value, 1.0f32, 1.0f32)
+    let s = base().height(50).surface(color).transition(Property.Background, Motion.linear(100))
+    cx.material("effect", 3, [5.0f32, value], s.transition(Property.Param(1), Motion.linear(100)))
+    ui.build(cx)
+    tick(mut ui, 0)
+  }
+  tick(mut ui, 25)
+  let n = ui.inspect_at(20.0f32, 20.0f32).expect_some("hit")
+  expect.equal(n.path, ["/effect"])
+  expect.equal(n.style.surface, Color.rgba(0.25f32, 0.75f32, 1.0f32, 1.0f32))
+  expect.equal(n.material, 3)
+  expect.equal(n.params, [5.0f32, 0.25f32])
+  tick(mut ui, 100)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+}
+
+#[test("replacing a keyed ancestor retires descendants even when the leaf text and local key match")]
+fn generation_scope() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  var a: View[Msg] = View.new()
+  a.column("parent", base())
+  a.button("child", "Go", Msg.Toggle, base())
+  a.end()
+  ui.build(a)
+  tick(mut ui, 0)
+  let key = "/parent/child"
+  let generation = ui.generation(key)
+  expect.equal(ui.focus(key), true)
+  var b: View[Msg] = View.new()
+  b.row("parent", base())
+  b.button("child", "Go", Msg.Toggle, base())
+  b.end()
+  ui.build(b)
+  tick(mut ui, 1)
+  expect.equal(ui.generation(key)>generation, true)
+  expect.equal(ui.focused(), "")
+}
+
+#[test("the visual inspector appends diagnostics without changing hit regions or cached scene")]
+fn inspector_overlay() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(mixer(0.5f32))
+  tick(mut ui, 0)
+  var scene = ui.snapshot(320, 240, Fake {})
+  let before = scene.items.len()
+  expect.equal(ui.paint_inspector(32.0f32, 145.0f32, mut scene, Fake {}), true)
+  expect.equal(scene.items.len()>before, true)
+  expect.equal(scene.balanced(), true)
+  expect.equal(ui.hit(32.0f32, 145.0f32), "/mixer/mute")
+  expect.equal(ui.snapshot(320, 240, Fake {}).items.len(), before)
+}

@@ -1,0 +1,400 @@
+// Declarative style refinements. Lengths are logical units until layout.
+use draw.Color
+use pkg.motion.{Property, Motion}
+
+#[derive(Eq)]
+pub type Align = | Start | Center | End | Stretch | Baseline
+
+#[derive(Eq)]
+pub type Direction = | Ltr | Rtl
+
+#[derive(Eq)]
+pub type Length = | Auto | Fit | Fixed(px: f32) | Fraction(ratio: f32) | Grow(weight: f32)
+
+#[derive(Eq)]
+pub struct Theme {
+  pub ink: Color,
+  pub panel: Color,
+  pub accent: Color,
+  pub control: Color,
+  pub hover: Color,
+  pub pressed: Color,
+  pub muted: Color,
+}
+
+fn rgb(r: f32, g: f32, b: f32) -> Color {
+  return Color.rgba(r, g, b, 1.0f32)
+}
+pub(pkg) fn clear() -> Color {
+  return Color.rgba(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+impl Theme {
+  pub fn dark() -> Theme {
+    return Theme {
+      ink: rgb(0.89f32, 0.94f32, 1.0f32),
+      panel: rgb(0.022f32, 0.032f32, 0.06f32),
+      accent: rgb(0.12f32, 0.81f32, 0.62f32),
+      control: rgb(0.063f32, 0.095f32, 0.14f32),
+      hover: rgb(0.10f32, 0.15f32, 0.22f32),
+      pressed: rgb(0.038f32, 0.068f32, 0.12f32),
+      muted: rgb(0.32f32, 0.39f32, 0.48f32)
+    }
+  }
+  pub fn light() -> Theme {
+    return Theme {
+      ink: rgb(0.02f32, 0.03f32, 0.05f32),
+      panel: rgb(0.94f32, 0.97f32, 1.0f32),
+      accent: rgb(0.03f32, 0.28f32, 0.6f32),
+      control: rgb(0.77f32, 0.81f32, 0.86f32),
+      hover: rgb(0.67f32, 0.74f32, 0.86f32),
+      pressed: rgb(0.57f32, 0.65f32, 0.8f32),
+      muted: rgb(0.24f32, 0.27f32, 0.30f32)
+    }
+  }
+}
+
+pub struct Transition {
+  pub property: Property, pub motion: Motion
+}
+
+#[derive(Eq)]
+type When = | Base | Selected | Hovered | Pressed | FocusVisible | Disabled
+
+type Change =
+  | Width(length: Length) | Height(length: Length)
+  | MinWidth(px: f32) | MaxWidth(px: f32) | MinHeight(px: f32) | MaxHeight(px: f32)
+  | Pad(x: f32, y: f32) | Gap(px: f32) | AlignCross(align: Align) | AlignMain(align: Align)
+  | Anchor(x: f32, y: f32) | Translate(x: f32, y: f32) | Scale(factor: f32)
+  | Background(top: Color, bottom: Color) | Border(color: Color, stroke: f32) | Radius(px: f32)
+  | Shadow(color: Color, blur: f32, y: f32) | Opacity(alpha: f32) | Blur(px: f32) | Backdrop(px: f32)
+  | Ink(color: Color) | Accent(color: Color) | Size(px: f32) | Clip | Mask | Wrap | DirectionOf(dir: Direction)
+  | TransitionTo(property: Property, motion: Motion)
+
+struct Rule {
+  when: When, change: Change
+}
+pub struct Style {
+  rules: List[Rule],
+  pub(pkg) inactive: Bool,
+  pub(pkg) chosen: Bool,
+}
+
+pub(pkg) fn px(n: Int) -> f32 {
+  return n.to_f64().to_f32()
+}
+
+impl Style {
+  pub fn new() -> Style {
+    return Style { rules: [], inactive: false, chosen: false }
+  }
+  fn add(self, change: Change) -> Style {
+    var s = self
+    s.rules.push(Rule { when: Base, change: change })
+    return s
+  }
+  fn refine(self, when: When, other: Style) -> Style {
+    var s = self
+    for rule in other.rules {
+      s.rules.push(Rule { when: when, change: rule.change })
+    }
+    return s
+  }
+  pub fn width(self, n: Int) -> Style {
+    return self.w(Fixed(px(n)))
+  }
+  pub fn height(self, n: Int) -> Style {
+    return self.h(Fixed(px(n)))
+  }
+  pub fn w(self, length: Length) -> Style {
+    return self.add(Width(length))
+  }
+  pub fn h(self, length: Length) -> Style {
+    return self.add(Height(length))
+  }
+  pub fn min_width(self, n: Int) -> Style {
+    return self.add(MinWidth(px(n)))
+  }
+  pub fn max_width(self, n: Int) -> Style {
+    return self.add(MaxWidth(px(n)))
+  }
+  pub fn min_height(self, n: Int) -> Style {
+    return self.add(MinHeight(px(n)))
+  }
+  pub fn max_height(self, n: Int) -> Style {
+    return self.add(MaxHeight(px(n)))
+  }
+  pub fn grow(self, weight: Int) -> Style {
+    return self.w(Grow(px(weight))).h(Grow(px(weight)))
+  }
+  pub fn fill(self) -> Style {
+    return self.w(Fraction(1.0f32)).h(Fraction(1.0f32))
+  }
+  pub fn pad(self, n: Int) -> Style {
+    return self.padding(n, n)
+  }
+  pub fn padding(self, x: Int, y: Int) -> Style {
+    return self.add(Pad(px(x), px(y)))
+  }
+  pub fn gap(self, n: Int) -> Style {
+    return self.add(Gap(px(n)))
+  }
+  pub fn align(self, align: Align) -> Style {
+    return self.add(AlignCross(align))
+  }
+  pub fn justify(self, align: Align) -> Style {
+    return self.add(AlignMain(align))
+  }
+  pub fn center(self) -> Style {
+    return self.align(Center).justify(Center)
+  }
+  pub fn absolute(self, x: Int, y: Int) -> Style {
+    return self.add(Anchor(px(x), px(y)))
+  }
+  pub fn translate(self, x: Int, y: Int) -> Style {
+    return self.add(Translate(px(x), px(y)))
+  }
+  pub fn lift(self, n: Int) -> Style {
+    return self.translate(0, -n)
+  }
+  pub fn scale(self, factor: f32) -> Style {
+    return self.add(Scale(factor))
+  }
+  pub fn surface(self, color: Color) -> Style {
+    return self.gradient(color, color)
+  }
+  pub fn gradient(self, top: Color, bottom: Color) -> Style {
+    return self.add(Background(top, bottom))
+  }
+  pub fn border(self, color: Color, stroke: Int) -> Style {
+    return self.add(Border(color, px(stroke)))
+  }
+  pub fn radius(self, n: Int) -> Style {
+    return self.add(Radius(px(n)))
+  }
+  pub fn shadow(self, color: Color, blur: Int, y: Int) -> Style {
+    return self.add(Shadow(color, px(blur), px(y)))
+  }
+  pub fn opacity(self, alpha: f32) -> Style {
+    return self.add(Opacity(alpha))
+  }
+  pub fn blur(self, n: Int) -> Style {
+    return self.add(Blur(px(n)))
+  }
+  pub fn backdrop(self, n: Int) -> Style {
+    return self.add(Backdrop(px(n)))
+  }
+  pub fn ink(self, color: Color) -> Style {
+    return self.add(Ink(color))
+  }
+  pub fn accent(self, color: Color) -> Style {
+    return self.add(Accent(color))
+  }
+  pub fn size(self, n: Int) -> Style {
+    return self.add(Size(px(n)))
+  }
+  pub fn font(self, n: Int) -> Style {
+    return self.size(n)
+  }
+  pub fn direction(self, dir: Direction) -> Style {
+    return self.add(DirectionOf(dir))
+  }
+  pub fn clip(self) -> Style {
+    return self.add(Clip)
+  }
+  pub fn mask(self) -> Style {
+    return self.add(Mask)
+  }
+  pub fn wrap(self) -> Style {
+    return self.add(Wrap)
+  }
+  pub fn disabled(self, value: Bool) -> Style {
+    var s = self
+    s.inactive = value
+    return s
+  }
+  pub fn selected(self, value: Bool) -> Style {
+    var s = self
+    s.chosen = value
+    return s
+  }
+  pub fn hover(self, style: Style) -> Style {
+    return self.refine(Hovered, style)
+  }
+  pub fn pressed(self, style: Style) -> Style {
+    return self.refine(Pressed, style)
+  }
+  pub fn focus_visible(self, style: Style) -> Style {
+    return self.refine(FocusVisible, style)
+  }
+  pub fn on_selected(self, style: Style) -> Style {
+    return self.refine(Selected, style)
+  }
+  pub fn on_disabled(self, style: Style) -> Style {
+    return self.refine(Disabled, style)
+  }
+  pub fn transition(self, property: Property, motion: Motion) -> Style {
+    return self.add(TransitionTo(property, motion))
+  }
+}
+
+pub struct Resolved {
+  pub width: Length, pub height: Length,
+  pub min_w: f32, pub max_w: f32, pub min_h: f32, pub max_h: f32,
+  pub pad_x: f32, pub pad_y: f32, pub gap: f32, pub align: Align, pub justify: Align,
+  pub absolute: Bool, pub left: f32, pub top: f32,
+  pub tx: f32, pub ty: f32, pub scale: f32,
+  pub surface: Color, pub bottom: Color, pub stroke: f32, pub border: Color, pub radius: f32,
+  pub shadow: Color, pub softness: f32, pub shadow_y: f32, pub opacity: f32, pub blur: f32, pub backdrop: f32,
+  pub ink: Color, pub accent: Color, pub size: f32, pub direction: Direction,
+  pub clip: Bool, pub mask: Bool, pub wrap: Bool, pub disabled: Bool, pub selected: Bool,
+  pub transitions: List[Transition],
+}
+
+impl Resolved {
+  pub(pkg) fn base(theme: Theme) -> Resolved {
+    return Resolved {
+      width: Auto,
+      height: Auto,
+      min_w: 0.0f32,
+      min_h: 0.0f32,
+      max_w: 10000000.0f32,
+      max_h: 10000000.0f32,
+      pad_x: 0.0f32,
+      pad_y: 0.0f32,
+      gap: 0.0f32,
+      align: Stretch,
+      justify: Start,
+      absolute: false,
+      left: 0.0f32,
+      top: 0.0f32,
+      tx: 0.0f32,
+      ty: 0.0f32,
+      scale: 1.0f32,
+      surface: clear(),
+      bottom: clear(),
+      stroke: 0.0f32,
+      border: clear(),
+      radius: 0.0f32,
+      shadow: clear(),
+      softness: 0.0f32,
+      shadow_y: 0.0f32,
+      opacity: 1.0f32,
+      blur: 0.0f32,
+      backdrop: 0.0f32,
+      ink: theme.ink,
+      accent: theme.accent,
+      size: 16.0f32,
+      direction: Ltr,
+      clip: false,
+      mask: false,
+      wrap: false,
+      disabled: false,
+      selected: false,
+      transitions: []
+    }
+  }
+  fn apply(mut self, style: Style, when: When) -> Unit {
+    for rule in style.rules {
+      if rule.when!=when {
+        continue
+      }
+      match rule.change {
+        Width(l) => self.width = l
+        Height(l) => self.height = l
+        MinWidth(n) => self.min_w = n.max(0.0f32)
+        MinHeight(n) => self.min_h = n.max(0.0f32)
+        MaxWidth(n) => self.max_w = n.max(0.0f32)
+        MaxHeight(n) => self.max_h = n.max(0.0f32)
+        Pad(x, y) => {
+          self.pad_x = x.max(0.0f32)
+          self.pad_y = y.max(0.0f32)
+        }
+        Gap(n) => self.gap = n.max(0.0f32)
+        AlignCross(a) => self.align = a
+        AlignMain(a) => self.justify = a
+        Anchor(x, y) => {
+          self.absolute = true
+          self.left = x
+          self.top = y
+        }
+        Translate(x, y) => {
+          self.tx = x
+          self.ty = y
+        }
+        Scale(k) => self.scale = k.max(0.0f32)
+        Background(a, b) => {
+          self.surface = a
+          self.bottom = b
+        }
+        Border(c, s) => {
+          self.stroke = s.max(0.0f32)
+          self.border = c
+        }
+        Radius(n) => self.radius = n.max(0.0f32)
+        Shadow(c, b, y) => {
+          self.shadow = c
+          self.softness = b.max(0.0f32)
+          self.shadow_y = y
+        }
+        Opacity(v) => self.opacity = v.clamp(0.0f32, 1.0f32)
+        Blur(n) => self.blur = n.max(0.0f32)
+        Backdrop(n) => self.backdrop = n.max(0.0f32)
+        Ink(c) => self.ink = c
+        Accent(c) => self.accent = c
+        Size(n) => self.size = n.max(1.0f32)
+        DirectionOf(d) => self.direction = d
+        Clip => self.clip = true
+        Mask => {
+          self.clip = true
+          self.mask = true
+        }
+        Wrap => self.wrap = true
+        TransitionTo(p, m) => self.transitions.push(Transition { property: p, motion: m })
+      }
+    }
+  }
+  pub(pkg) fn resolve(mut self, local: Style, theme: Theme, control: Bool, hover: Bool, pressed: Bool, focus: Bool) -> Unit {
+    self.selected = local.chosen
+    self.disabled = self.disabled || local.inactive
+    if control {
+      self.surface = if self.disabled {
+        theme.control
+      } else if pressed {
+        theme.pressed
+      } else if hover {
+        theme.hover
+      } else {
+        theme.control
+      }
+      self.bottom = self.surface
+      self.radius = 8.0f32
+      self.pad_x = 10.0f32
+      self.pad_y = 7.0f32
+      if self.selected {
+        self.border = self.accent
+        self.stroke = 1.0f32
+      }
+    }
+    self.apply(local, Base)
+    if self.selected {
+      self.apply(local, Selected)
+    }
+    if self.disabled {
+      self.ink = theme.muted
+      self.apply(local, Disabled)
+    } else {
+      if hover {
+        self.apply(local, Hovered)
+      }
+      if pressed {
+        self.apply(local, Pressed)
+      }
+      if focus {
+        self.apply(local, FocusVisible)
+      }
+    }
+    self.max_w = self.max_w.max(self.min_w)
+    self.max_h = self.max_h.max(self.min_h)
+  }
+}
