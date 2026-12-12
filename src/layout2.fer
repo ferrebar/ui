@@ -4,6 +4,7 @@
 use draw.Rect
 use pkg.animation.Animation
 use pkg.edit.Editor
+use pkg.field.Line
 use pkg.scene.{Font, Scene}
 use pkg.style.{Style, Resolved, Direction, Theme, Length, Align, px}
 
@@ -52,6 +53,7 @@ pub(pkg) struct Node {
   pub(pkg) level: f32,
   pub(pkg) limit: Int,
   pub(pkg) editor: Editor,
+  pub(pkg) line: Line,
   pub(pkg) style: Style,
   pub(pkg) resolved: Resolved,
   pub(pkg) animation: Animation,
@@ -76,6 +78,7 @@ pub(pkg) struct Node {
   pub(pkg) maximum: f32,
   pub(pkg) virtual_height: f32,
   pub(pkg) virtual_start: f32,
+  pub(pkg) exposed: Bool,
   pub(pkg) actionable: Bool,
 }
 
@@ -93,6 +96,7 @@ impl Node {
       level: 0.0f32,
       limit: 0,
       editor: Editor.new(""),
+      line: Line.new(),
       resolved: Resolved.base(Theme.dark()),
       animation: Animation.new(),
       material: 0,
@@ -116,11 +120,12 @@ impl Node {
       maximum: 0.0f32,
       virtual_height: 0.0f32,
       virtual_start: 0.0f32,
+      exposed: true,
       actionable: false
     }
   }
   pub(pkg) fn visible(self) -> Bool {
-    return self.clip.w>0.0f32 && self.clip.h>0.0f32 && self.scale>0.0f32
+    return self.exposed && self.clip.w>0.0f32 && self.clip.h>0.0f32 && self.scale>0.0f32
   }
   pub(pkg) fn control(self) -> Bool {
     return self.role==Role.Button || self.role==Role.Field || self.role==Role.Slider || self.actionable
@@ -159,7 +164,7 @@ impl Node {
     return self.resolved.pad_x * self.scale
   }
   pub(pkg) fn hit(self, x: f32, y: f32) -> Bool {
-    if !inside(self.clip, 0.0f32, x, y) || !inside(self.rect, self.resolved.radius * self.scale, x, y) {
+    if !self.exposed || !inside(self.clip, 0.0f32, x, y) || !inside(self.rect, self.resolved.radius * self.scale, x, y) {
       return false
     }
     if let Some(e) = self.custom {
@@ -490,19 +495,8 @@ pub(pkg) fn arrange[F: affine + Font](nodes: mut List[Node], viewport: Rect, dpi
     })
     nodes[i].rect = rect
     nodes[i].clip = clip
+    nodes[i].exposed = nodes[parent].exposed && s.opacity>0.0f32 && scale>0.0f32
     nodes[i].scale = scale
     nodes[i].size = round(s.size * scale).max(1)
-    if n.role==Role.Field {
-      var editor = n.editor
-      let size = nodes[i].size
-      let w = round(rect.w - 2.0f32 * s.pad_x * scale).max(1)
-      let at = font.caret(n.text, size, editor.cursor)
-      editor.offset = editor.offset.min(at).max(at - w + 1).max(0)
-      editor.stops.clear()
-      for j in 0..=n.text.len() {
-        editor.stops.push(font.caret(n.text, size, j))
-      }
-      nodes[i].editor = editor
-    }
   }
 }

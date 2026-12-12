@@ -109,12 +109,20 @@ fn mixer(cx: mut View[Msg], volume: f32, muted: Bool) -> Unit {
 - `cx.field` uses grapheme indices and a single-line limit.
   `surface.selection()` and `surface.edit(text, cursor, anchor)` let a
   host supply clipboard and undo. `preedit` is transient and `Event.Text`
-  commits. `caret()` gives a framebuffer rectangle. Keyboard navigation
-  uses logical grapheme order. Provide shaping, IME and visual bidi
-  navigation through the host's text services.
+  commits. `preedit_at(text, cursor)` takes a grapheme offset inside the
+  transient composition. Plain `preedit(text)` places the cursor at its end.
+  `caret()` returns the same framebuffer rectangle used for painting after
+  layout, including scrolling and composition. Left, Right, Home, End and
+  pointer selection follow visual grapheme order, preserving which edge of
+  a mixed-direction boundary was selected. This uses the provider's
+  `caret(i)` and `selection(i, i + 1)` for each grapheme. The provider
+  should return its occupied visual span, including trailing whitespace.
+  Selection indices, deletion and committed edits remain logical.
 - `semantics()` returns visible names, values, states, bounds and parent
-  paths in the active modal scope. `focus(path)` and `activate(path)`
-  expose actions for an accessibility adapter. `inspect(path)` and
+  paths in the active modal scope. `focus(path)`, `activate(path)` and
+  `set_slider(path, value)` expose actions for an accessibility adapter.
+  Slider writes emit the usual clamped change message for an enabled
+  slider in scope. `inspect(path)` and
   `inspect_at(x, y)` expose the resolved style, ancestor path, geometry,
   material, sampled parameters and redraw cause. Append
   `paint_inspector(x, y, mut scene, font)` to visualize the picked node.
@@ -157,9 +165,23 @@ let _ = surface.play("/mixer/mute", pulse, None)
 Use `Timeline.parallel` for independent channels and `repeat(0)` for an
 explicit loop. `play` takes an optional completion message and belongs to
 the current generation. Call it in response to an event. `demand()` returns
-`Idle`, `At(timestamp_ms)` or `NextFrame`. Clipped animations do not keep
-a window awake. Zero-sized viewports suspend animation time until resume.
-`reduce_motion(true)` snaps transitions and suppresses repeating effects.
+`Idle`, `At(timestamp_ms)` or `NextFrame`. Clipped paint-only animations
+sleep until visible or until a finite timeline's completion deadline.
+Transforms, layout and opacity can restore visibility, so those tracks
+continue to request samples. A finite timeline emits completion once.
+An indefinite loop has no completion message. Zero-sized viewports suspend
+animation time until resume. `reduce_motion(true)` snaps transitions and
+suppresses repeating effects.
+
+Use `Style.new().exit_fade(180)` on a container to fade its resolved
+subtree when removed. Focus, capture, semantics and callbacks retire
+immediately. A separate non-interactive overlay composites the last
+layout over live content, clipped to the original bounds. It reuses the
+host's current font and texture references, so keep those available until
+the fade ends. Nested fades share the outer group. A remount at the same
+path or reduced motion cancels the overlay. Durations are capped at five
+seconds. At most 32 groups and 4,096 nodes are retained across the surface.
+Additional subtrees are removed immediately.
 
 ## Immediate widgets and DrawList
 

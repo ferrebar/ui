@@ -4,8 +4,10 @@ use std.collections.Map
 use draw.Rect
 use pkg.Pointer
 use pkg.edit.{Editor, Key}
+use pkg.field.Line
 use pkg.scene.{Font, Scene, Primitive}
 use pkg.paint.paint_tree
+use pkg.fades.Fade
 use pkg.style.{Style, Theme, Resolved, px, clear}
 use pkg.motion.{FrameDemand, Motion, Property, Timeline, earliest}
 use pkg.layout2.{Node, arrange, inside, round, empty}
@@ -264,6 +266,7 @@ pub struct Surface[M] {
   game_keys: List[Key],
   keyboard: Bool,
   composing: String,
+  composing_at: Int,
   time: f64,
   paused: Option[f64],
   shift: f64,
@@ -272,6 +275,7 @@ pub struct Surface[M] {
   cause: String,
   diagnostics: List[String],
   pending: List[M],
+  exits: List[Fade],
   viewport: Rect,
   scale: f32,
   cache: Option[Scene],
@@ -298,6 +302,7 @@ impl[M] Surface[M] {
       game_keys: [],
       keyboard: false,
       composing: "",
+      composing_at: 0,
       time: 0.0,
       paused: None,
       shift: 0.0,
@@ -306,6 +311,7 @@ impl[M] Surface[M] {
       cause: "initial",
       diagnostics: [],
       pending: [],
+      exits: [],
       cache: None,
       dirty: true,
       blink_start: 0.0,
@@ -430,6 +436,41 @@ impl[M] Surface[M] {
     return true
   }
 
+  // Bound both the number of isolated groups and the retained node count.
+  fn retire(mut self, next: View[M]) -> Unit {
+    if self.reduced {
+      self.exits.clear()
+      return
+    }
+    var exits: List[Fade] = []
+    var room = 4096
+    for fade in self.exits {
+      if next.indices.get(fade.key).is_none() {
+        exits.push(fade)
+        room -= fade.nodes.len() - 1
+      }
+    }
+    var active = ""
+    for i in 1..self.tree.nodes.len() {
+      if exits.len()>=32 || room<=0 {
+        break
+      }
+      let n = self.tree.nodes[i]
+      if n.style.exit_ms<=0 || next.indices.get(n.key).is_some() {
+        continue
+      }
+      if !active.is_empty() && n.key.starts_with(active) && n.role!=Role.Modal {
+        continue
+      }
+      if let Some(fade) = Fade.capture(self.tree.nodes, i, room) {
+        exits.push(fade)
+        room -= fade.nodes.len() - 1
+        active = n.key + "/"
+      }
+    }
+    self.exits = exits
+  }
+
   /// Publish a complete build. Only matching key paths and roles retain state.
   pub fn build(mut self, view: View[M]) -> Unit {
     var next = view
@@ -454,6 +495,7 @@ impl[M] Surface[M] {
           next.bindings[i].completed = self.tree.bindings[j].completed
           if item.role==Role.Field && item.text==old.text {
             next.nodes[i].editor = old.editor
+            next.nodes[i].line = old.line
           }
         } else {
           self.serial += 1
@@ -474,6 +516,7 @@ impl[M] Surface[M] {
         self.order.push(i)
       }
     }
+    self.retire(next)
     self.tree = next
     if self.generation(self.focus_key)!=old_focus {
       self.set_focus("", false)
@@ -521,7 +564,11 @@ impl[M] Surface[M] {
     }
     let n = self.tree.nodes[i]
     self.tree.nodes[i].animation.play(timeline, self.time, n.resolved, n.current)
-    self.tree.bindings[i].completed = completion
+    self.tree.bindings[i].completed = if timeline.looping() {
+      None
+    } else {
+      completion
+    }
     self.invalidate("timeline")
     return true
   }
@@ -592,8 +639,38 @@ impl[M] Surface[M] {
     if !self.blurred && self.focus_key.is_empty() && !self.modals.is_empty() {
       let _ = self.travel(false)
     }
+    for i in self.order {
+      let n = self.tree.nodes[i]
+      if n.role==Role.Field && n.visible() {
+        var line = n.line
+        var editor = n.editor
+        let mark = if self.focus_key==n.key {
+          self.composing
+        } else {
+          ""
+        }
+        line.arrange(mut editor, n.rect, n.inset(), n.scale, n.size, mark, self.composing_at, font)
+        self.tree.nodes[i].line = line
+        self.tree.nodes[i].editor = editor
+      }
+    }
     self.dirty = false
     self.demand = Idle
+    if self.reduced || self.exits.is_empty() {
+      self.exits.clear()
+    } else {
+      var active: List[Fade] = []
+      for snapshot in self.exits {
+        var fade = snapshot
+        if fade.sample(self.time) {
+          active.push(fade)
+        }
+      }
+      self.exits = active
+      if !self.exits.is_empty() {
+        self.demand = NextFrame
+      }
+    }
     self.caret_on = true
     if self.selection().is_some() && !self.reduced && self.composing.is_empty() {
       let tick = ((self.time - self.blink_start).max(0.0) / 500.0).floor()
@@ -602,10 +679,12 @@ impl[M] Surface[M] {
     }
     for i in self.order {
       let n = self.tree.nodes[i]
-      if !n.visible() {
-        continue
+      let request = if n.visible() {
+        n.animation.demand
+      } else {
+        n.animation.hidden
       }
-      let d: FrameDemand = match n.animation.demand {
+      let d: FrameDemand = match request {
         At(t) => At(t + self.shift)
         other => other
       }
@@ -732,22 +811,26 @@ impl[M] Surface[M] {
   }
   pub fn caret(self) -> Option[Rect] {
     let n = self.tree.nodes[self.index(self.focus_key)]
-    if n.role!=Role.Field || n.editor.cursor>=n.editor.stops.len() {
+    if n.role!=Role.Field || n.line.caret.h<=0.0f32 || !n.visible() || self.paused.is_some() {
       return None
     }
-    let position = n.editor.stops[n.editor.cursor] - n.editor.offset
-    let h = px(n.size)
-    return Some(Rect.new(n.rect.x + n.inset() + px(position), n.rect.y + (n.rect.h - h) * 0.5f32, 1.0f32, h))
+    return Some(n.line.caret)
   }
   pub fn preedit(mut self, text: String) -> Unit {
+    self.preedit_at(text, text.len())
+  }
+  /// Update transient composition. The insertion point is a grapheme index within text.
+  pub fn preedit_at(mut self, text: String, cursor: Int) -> Unit {
     if self.selection().is_some() {
       self.composing = text
+      self.composing_at = cursor.clamp(0, text.len())
       self.invalidate("preedit")
     }
   }
   fn update_editor(mut self, i: Int, editor: Editor, result: mut Response[M]) -> Unit {
     let value = editor.value
     if self.tree.nodes[i].text!=value {
+      self.tree.nodes[i].line = Line.new()
       if let Some(change) = self.tree.bindings[i].edited {
         result.messages.push(change(value))
       }
@@ -862,19 +945,7 @@ impl[M] Surface[M] {
     } else if n.role==Role.Field {
       var editor = n.editor
       let target = round(local) + editor.offset
-      var nearest = 0
-      var distance = 100000000
-      for k in 0..editor.stops.len() {
-        let d = (editor.stops[k] - target).abs()
-        if d<distance {
-          nearest = k
-          distance = d
-        }
-      }
-      editor.cursor = nearest
-      if !extend {
-        editor.anchor = nearest
-      }
+      self.tree.nodes[i].line.click(mut editor, target, extend)
       self.update_editor(i, editor, mut result)
     }
   }
@@ -988,7 +1059,7 @@ impl[M] Surface[M] {
         }
       } else if n.role==Role.Field {
         var editor = n.editor
-        editor.key(key)
+        self.tree.nodes[i].line.key(mut editor, key)
         self.update_editor(i, editor, mut result)
       } else if n.role==Role.Slider {
         let value = match key {
@@ -1124,6 +1195,9 @@ impl[M] Surface[M] {
       mut scene,
       font
     )
+    for fade in self.exits {
+      fade.paint(mut scene, font)
+    }
   }
 }
 
@@ -1190,5 +1264,17 @@ impl[M] Surface[M] {
     }
     scene.pop_clip()
     return true
+  }
+}
+
+impl[M] Surface[M] {
+  /// Set an accessible slider through the same clamped message path as dragging.
+  pub fn set_slider(mut self, key: String, value: f32) -> Response[M] {
+    var reply: Response[M] = Response.new()
+    let i = self.index(key)
+    if value.is_finite() && self.eligible(i) && self.tree.nodes[i].role==Role.Slider {
+      self.level(i, value, mut reply)
+    }
+    return reply
   }
 }

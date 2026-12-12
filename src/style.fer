@@ -78,6 +78,7 @@ pub struct Style {
   rules: List[Rule],
   pub(pkg) inactive: Bool,
   pub(pkg) chosen: Bool,
+  pub(pkg) exit_ms: Int,
 }
 
 pub(pkg) fn px(n: Int) -> f32 {
@@ -86,7 +87,7 @@ pub(pkg) fn px(n: Int) -> f32 {
 
 impl Style {
   pub fn new() -> Style {
-    return Style { rules: [], inactive: false, chosen: false }
+    return Style { rules: [], inactive: false, chosen: false, exit_ms: 0 }
   }
   fn add(self, change: Change) -> Style {
     var s = self
@@ -99,6 +100,12 @@ impl Style {
       s.rules.push(Rule { when: when, change: rule.change })
     }
     return s
+  }
+  /// On removal paint a non-interactive snapshot for up to five seconds.
+  pub fn exit_fade(self, ms: Int) -> Style {
+    var style = self
+    style.exit_ms = ms.clamp(0, 5000)
+    return style
   }
   pub fn width(self, n: Int) -> Style {
     return self.w(Fixed(px(n)))

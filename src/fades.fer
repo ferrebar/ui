@@ -1,0 +1,104 @@
+// Retain resolved visual data only. Exits own no messages, input or clock
+// tracks. The frozen subtree is composited above live content as a group.
+use draw.Rect
+use pkg.animation.Animation
+use pkg.layout2.{Node, Role}
+use pkg.paint.paint_tree
+use pkg.scene.{Font, Scene, Mask}
+
+pub(pkg) struct Fade {
+  pub(pkg) key: String,
+  pub(pkg) nodes: List[Node],
+  order: List[Int],
+  masks: List[Mask],
+  clip: Rect,
+  duration: f64,
+  start: Option[f64],
+  alpha: f32,
+}
+
+impl Fade {
+  pub(pkg) fn capture(tree: List[Node], root: Int, limit: Int) -> Option[Fade] {
+    let n = tree[root]
+    if n.style.exit_ms==0 || !n.visible() || limit<=0 {
+      return None
+    }
+    var masks: List[Mask] = []
+    if n.role!=Role.Modal {
+      var parent = n.parent
+      while parent>0 {
+        let a = tree[parent]
+        if a.resolved.mask {
+          masks.push(Mask { rect: a.rect, radius: a.resolved.radius * a.scale })
+        }
+        if a.role==Role.Modal {
+          break
+        }
+        parent = a.parent
+      }
+    }
+    var placeholder = tree[0]
+    placeholder.children = []
+    var nodes: List[Node] = [placeholder]
+    var order: List[Int] = []
+    var detached = 0
+    var remap: List[Int] = []
+    for i in root..tree.len() {
+      var item = tree[i]
+      if i>root && item.parent<root {
+        break
+      }
+      if i>root && item.role==Role.Modal && detached==0 {
+        detached = i
+      }
+      if detached>0 && (i==detached || item.parent>=detached) {
+        remap.push(0)
+        continue
+      }
+      detached = 0
+      if order.len()>=limit {
+        return None
+      }
+      item.parent = if i==root {
+        0
+      } else {
+        remap[item.parent - root]
+      }
+      item.children = []
+      item.animation = Animation.new()
+      remap.push(nodes.len())
+      order.push(nodes.len())
+      nodes.push(item)
+    }
+    return Some(
+      Fade {
+        key: n.key,
+        nodes: nodes,
+        order: order,
+        masks: masks,
+        clip: n.clip,
+        duration: n.style.exit_ms.to_f64(),
+        start: None,
+        alpha: 1.0f32
+      }
+    )
+  }
+  pub(pkg) fn sample(mut self, now: f64) -> Bool {
+    let start = self.start.unwrap_or(now)
+    self.start = Some(start)
+    let t = ((now - start) / self.duration).clamp(0.0, 1.0)
+    self.alpha = (1.0 - t).to_f32()
+    return t<1.0
+  }
+  pub(pkg) fn paint[F: affine + Font](self, scene: mut Scene, font: F) -> Unit {
+    for mask in self.masks {
+      scene.push_mask(mask.rect, mask.radius)
+    }
+    scene.begin_layer(self.clip, self.alpha, 0.0f32)
+    paint_tree(self.nodes, self.order, self.clip, "", false, "", false, mut scene, font)
+    scene.end_layer()
+    for _ in self.masks {
+      scene.pop_clip()
+    }
+  }
+}

@@ -31,35 +31,29 @@ fn slider(scene: mut Scene, n: Node) -> Unit {
 }
 
 fn field[F: affine + Font](scene: mut Scene, n: Node, font: F, focus: Bool, preedit: String, caret: Bool) -> Unit {
-  let editor = n.editor
+  let line = n.line
   let r = n.rect
-  let h = font.height(n.text, n.size)
-  let top = round(r.y + (r.h - px(h)) * 0.5f32)
-  let x = round(r.x + n.inset()) - editor.offset
-  let baseline = top + font.baseline(n.text, n.size)
-  let first = editor.anchor.min(editor.cursor)
-  let last = editor.anchor.max(editor.cursor)
+  let top = round(line.caret.y)
+  let baseline = top + font.baseline(line.text, n.size)
   scene.push_clip(Rect.new(r.x + n.inset(), r.y, r.w - 2.0f32 * n.inset(), r.h))
-  var text = n.text
-  var cursor = editor.cursor
-  if focus && !preedit.is_empty() {
-    let prefix = n.text[..first] + preedit
-    text = prefix + n.text[last..]
-    cursor = prefix.len().min(text.len())
-    for span in font.selection(text, n.size, first.min(text.len()), cursor) {
-      scene.fill(Rect.new(px(x + span.x), px(top + h - 1), px(span.width), 1.0f32), n.resolved.accent)
-    }
-  } else if focus && first!=last {
+  if focus && line.first!=line.last {
     var color = n.resolved.accent
-    color.a *= 0.33f32
-    for span in font.selection(n.text, n.size, first, last) {
-      scene.fill(Rect.new(px(x + span.x), px(top), px(span.width), px(h)), color)
+    if preedit.is_empty() {
+      color.a *= 0.33f32
+    }
+    let h = if preedit.is_empty() {
+      line.caret.h
+    } else {
+      1.0f32
+    }
+    let y = line.caret.y + line.caret.h - h
+    for span in font.selection(line.text, n.size, line.first, line.last) {
+      scene.fill(Rect.new(px(line.x + span.x), y, px(span.width), h), color)
     }
   }
-  font.text(mut scene, text, x, baseline, n.size, n.resolved.ink)
+  font.text(mut scene, line.text, line.x, baseline, n.size, n.resolved.ink)
   if focus && caret {
-    let left = x + font.caret(text, n.size, cursor)
-    scene.fill(Rect.new(px(left), px(top), n.scale.max(1.0f32), px(h)), n.resolved.accent)
+    scene.fill(line.caret, n.resolved.accent)
   }
   scene.pop_clip()
 }
@@ -147,6 +141,9 @@ pub(pkg) fn paint_tree[F: affine + Font](
   var stack: List[Int] = []
   for i in order {
     let n = nodes[i]
+    if !n.exposed {
+      continue
+    }
     let parent = if n.role==Role.Modal {
       0
     } else {

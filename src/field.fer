@@ -1,0 +1,208 @@
+// Visual cells use the same metrics as painting. A single logical boundary
+// may have two x coordinates at the junction of LTR and RTL runs.
+use draw.Rect
+use pkg.edit.{Editor, Key}
+use pkg.scene.Font
+use pkg.style.px
+
+struct Cell {
+  index: Int,
+  leading: Int,
+  trailing: Int,
+}
+
+struct Point {
+  at: Int, trailing: Bool
+}
+
+fn edge(cell: Cell, right: Bool) -> Point {
+  let trailing = right==(cell.trailing>=cell.leading)
+  let at = if trailing {
+    cell.index + 1
+  } else {
+    cell.index
+  }
+  return Point { at: at, trailing: trailing }
+}
+
+fn round(n: f32) -> Int {
+  return f64.from(n).round().try_to_int().unwrap_or(0)
+}
+
+pub(pkg) struct Line {
+  cells: List[Cell],
+  trailing: Bool,
+  anchor_trailing: Bool,
+  pub(pkg) text: String,
+  pub(pkg) first: Int,
+  pub(pkg) last: Int,
+  pub(pkg) x: Int,
+  pub(pkg) caret: Rect,
+}
+
+impl Line {
+  pub(pkg) fn new() -> Line {
+    return Line {
+      cells: [],
+      trailing: false,
+      anchor_trailing: false,
+      text: "",
+      first: 0,
+      last: 0,
+      x: 0,
+      caret: Rect.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+  }
+  fn location(self, point: Point) -> Int {
+    for cell in self.cells {
+      if point.at==cell.index && (!point.trailing || point.at==0) {
+        return cell.leading
+      }
+      if point.at==cell.index + 1 && (point.trailing || point.at==self.cells.len()) {
+        return cell.trailing
+      }
+    }
+    return 0
+  }
+  fn pick(self, x: Int) -> Point {
+    var point = Point { at: 0, trailing: false }
+    for cell in self.cells {
+      if x * 2<cell.leading + cell.trailing {
+        return edge(cell, false)
+      }
+      point = edge(cell, true)
+      if x<cell.leading.max(cell.trailing) {
+        return point
+      }
+    }
+    return point
+  }
+  fn seek(mut self, editor: mut Editor, point: Point, extend: Bool) -> Unit {
+    editor.cursor = point.at.clamp(0, editor.value.len())
+    self.trailing = point.trailing
+    if !extend {
+      editor.anchor = editor.cursor
+      self.anchor_trailing = point.trailing
+    }
+  }
+  pub(pkg) fn click(mut self, editor: mut Editor, x: Int, extend: Bool) -> Unit {
+    let point = self.pick(x)
+    self.seek(mut editor, point, extend)
+  }
+  fn step(self, editor: Editor, right: Bool, extend: Bool) -> Point {
+    var target = Point { at: editor.cursor, trailing: self.trailing }
+    let x = self.location(target)
+    if !extend && editor.anchor!=editor.cursor {
+      let anchor = Point { at: editor.anchor, trailing: self.anchor_trailing }
+      if (self.location(anchor)>x)==right {
+        return anchor
+      }
+      return target
+    }
+    for cell in self.cells {
+      if cell.leading==cell.trailing {
+        continue
+      }
+      if right && cell.leading.max(cell.trailing)>x {
+        return edge(cell, true)
+      }
+      if !right && cell.leading.min(cell.trailing)<x {
+        target = edge(cell, false)
+      }
+    }
+    return target
+  }
+  pub(pkg) fn key(mut self, editor: mut Editor, key: Key) -> Unit {
+    if self.cells.len()==editor.value.len() {
+      match key {
+        Left(extend) | Right(extend) => {
+          let point = self.step(editor, key==Key.Right(extend), extend)
+          self.seek(mut editor, point, extend)
+          return
+        }
+        Home(extend) | End(extend) => {
+          let point = self.pick(
+            if key==Key.Home(extend) {
+              -1
+            } else {
+              100000000
+            }
+          )
+          self.seek(mut editor, point, extend)
+          return
+        }
+        _ => {
+        }
+      }
+    }
+    editor.key(key)
+    self.trailing = false
+    self.anchor_trailing = false
+  }
+
+  /// Resolve committed cells, temporary composition and scroll together.
+  /// Selection(i, i+1) gives the other end of a grapheme even at a bidi split.
+  pub(pkg) fn arrange[F: affine + Font](
+    mut self,
+    editor: mut Editor,
+    rect: Rect,
+    inset: f32,
+    scale: f32,
+    size: Int,
+    mark: String,
+    mark_at: Int,
+    font: F
+  ) -> Unit {
+    self.cells.clear()
+    let value = editor.value
+    for i in 0..value.len() {
+      let leading = font.caret(value, size, i)
+      let spans = font.selection(value, size, i, i + 1)
+      var trailing = leading
+      if !spans.is_empty() {
+        let span = spans[0]
+        trailing = if leading==span.x {
+          span.x + span.width
+        } else {
+          span.x
+        }
+      }
+      self.cells.push(Cell { index: i, leading: leading, trailing: trailing })
+    }
+    self.cells.sort_by_key(|cell| cell.leading.min(cell.trailing))
+    self.text = value
+    self.first = editor.anchor.min(editor.cursor)
+    self.last = editor.anchor.max(editor.cursor)
+    var cursor = self.location(Point { at: editor.cursor, trailing: self.trailing })
+    if !mark.is_empty() {
+      let head = value[..self.first]
+      let prefix = head + mark
+      self.text = prefix + value[self.last..]
+      self.last = prefix.len().min(self.text.len())
+      self.first = self.first.min(self.last)
+      let stop = (head + mark[..mark_at.clamp(0, mark.len())]).len().min(self.text.len())
+      cursor = font.caret(self.text, size, stop)
+      // At the end of the composition prefer the trailing edge of its
+      // last grapheme, even if the next committed run has another direction.
+      if stop>0 && stop==self.last {
+        let spans = font.selection(self.text, size, stop - 1, stop)
+        if !spans.is_empty() {
+          let span = spans[0]
+          cursor = if font.caret(self.text, size, stop - 1)==span.x {
+            span.x + span.width
+          } else {
+            span.x
+          }
+        }
+      }
+    }
+    let bar = round(scale).max(1)
+    let width = round(rect.w - 2.0f32 * inset).max(bar)
+    let height = font.height(self.text, size)
+    let top = round(rect.y + (rect.h - px(height)) * 0.5f32)
+    let max_offset = (font.width(self.text, size) - width + bar).max(0)
+    editor.offset = editor.offset.min(cursor).max(cursor - width + bar).clamp(0, max_offset)
+    self.x = round(rect.x + inset) - editor.offset
+    self.caret = Rect.new(px(self.x + cursor), px(top), px(bar), px(height))
+  }
+}

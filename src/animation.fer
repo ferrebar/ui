@@ -112,11 +112,12 @@ pub(pkg) struct Animation {
   channels: List[Channel],
   playing: Option[Playing],
   pub(pkg) demand: FrameDemand,
+  pub(pkg) hidden: FrameDemand,
 }
 
 impl Animation {
   pub(pkg) fn new() -> Animation {
-    return Animation { channels: [], playing: None, demand: Idle }
+    return Animation { channels: [], playing: None, demand: Idle, hidden: Idle }
   }
   pub(pkg) fn play(mut self, timeline: Timeline, now: f64, style: Resolved, params: List[f32]) -> Unit {
     var initial: List[Start] = []
@@ -125,9 +126,20 @@ impl Animation {
     }
     self.playing = Some(Playing { timeline: timeline, start: now, initial: initial })
   }
+  // A hidden transform may bring the node into view without user input.
+  // Paint-only changes can wait until their next visible sample.
+  fn schedule(mut self, property: Property, demand: FrameDemand) -> Unit {
+    self.demand = earliest(self.demand, demand)
+    match property {
+      TranslateX | TranslateY | Scale | Width | Height | Padding | FontSize | Opacity => self.hidden = earliest(self.hidden, demand)
+      _ => {
+      }
+    }
+  }
   /// True once, when the explicit timeline completes.
   pub(pkg) fn update(mut self, style: mut Resolved, params: mut List[f32], now: f64, reduced: Bool) -> Bool {
     self.demand = Idle
+    self.hidden = Idle
     var next: List[Channel] = []
     let transitions = style.transitions
     for transition in transitions {
@@ -164,7 +176,7 @@ impl Animation {
         tracks[i].retarget(values[i], transition.motion, now)
         let sample = tracks[i].sample(now)
         values[i] = sample.value
-        self.demand = earliest(self.demand, sample.demand)
+        self.schedule(property, sample.demand)
       }
       write(mut style, mut params, property, values)
       next.push(Channel { property: property, tracks: tracks })
@@ -178,7 +190,9 @@ impl Animation {
         return true
       }
       if !done {
-        self.demand = earliest(self.demand, run.timeline.deadline(run.start))
+        let deadline = run.timeline.deadline(run.start)
+        self.demand = earliest(self.demand, deadline)
+        self.hidden = earliest(self.hidden, deadline)
       }
       for source in run.initial {
         var values = source.values
@@ -188,7 +202,7 @@ impl Animation {
             At(t) => At(t + run.start)
             other => other
           }
-          self.demand = earliest(self.demand, demand)
+          self.schedule(source.property, demand)
           values[i] = sample.value
         }
         write(mut style, mut params, source.property, values)
@@ -204,6 +218,7 @@ impl Animation {
       if done {
         self.playing = None
         self.demand = NextFrame
+        self.hidden = NextFrame
         return true
       }
     }

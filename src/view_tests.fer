@@ -603,3 +603,312 @@ fn inspector_overlay() -> Unit {
   expect.equal(ui.hit(32.0f32, 145.0f32), "/mixer/mute")
   expect.equal(ui.snapshot(320, 240, Fake {}).items.len(), before)
 }
+
+// Visual order of "AאבZ" is A, bet, aleph, Z. The same logical caret
+// on either side of that RTL span maps to x=10 or x=30.
+struct Mixed {
+}
+impl Font for Mixed {
+  fn width(self, text: String, size: Int) -> Int {
+    return text.len() * 10
+  }
+  fn height(self, text: String, size: Int) -> Int {
+    return if text=="AאבZ" {
+      22
+    } else {
+      18
+    }
+  }
+  fn baseline(self, text: String, size: Int) -> Int {
+    return 15
+  }
+  fn caret(self, text: String, size: Int, at: Int) -> Int {
+    if text=="AאבZ" {
+      let stops = [0, 30, 20, 30, 40]
+      return stops[at]
+    }
+    return at * 10
+  }
+  fn hit(self, text: String, size: Int, x: Int) -> Int {
+    return ((x + 5) / 10).clamp(0, text.len())
+  }
+  fn selection(self, text: String, size: Int, start: Int, end: Int) -> List[Span] {
+    if text=="AאבZ" && end==start + 1 {
+      let left = [0, 20, 10, 30]
+      return [Span { x: left[start], width: 10 }]
+    }
+    return [Span { x: start * 10, width: (end - start) * 10 }]
+  }
+  fn text(self, scene: mut Scene, text: String, x: Int, baseline: Int, size: Int, color: Color) -> Unit {
+    scene.glyph(
+      1,
+      rect(x, baseline - 15, self.width(text, size), self.height(text, size)),
+      Rect.full_uv(),
+      color
+    )
+  }
+}
+fn field_surface(value: String, width: Int) -> Surface[Msg] {
+  var cx: View[Msg] = View.new()
+  cx.field("field", value, 64, edit, base().width(width).height(30).pad(0).radius(0))
+  var surface: Surface[Msg] = Surface.new()
+  surface.build(cx)
+  surface.layout(rect(0, 0, 320, 240), 1.0f32, 0.0, Mixed {})
+  return surface
+}
+fn mixed_tick(surface: mut Surface[Msg]) -> Unit {
+  surface.layout(rect(0, 0, 320, 240), 1.0f32, 10.0, Mixed {})
+}
+
+#[
+  test("bidi pointer selection preserves both edges of a split caret and arrows follow visual order"),
+]
+fn visual_carets() -> Unit {
+  var ui = field_surface("AאבZ", 100)
+  let _ = ui.dispatch(ptr(Pointer.Down, 9, 12))
+  let _ = ui.dispatch(ptr(Pointer.Up, 9, 12))
+  mixed_tick(mut ui)
+  expect.equal(ui.selection().expect_some("field").cursor, 1)
+  expect.equal(ui.caret().expect_some("caret").x, 10.0f32)
+  let _ = ui.dispatch(Event.Press(Key.Right(false)))
+  mixed_tick(mut ui)
+  expect.equal(ui.selection().expect_some("field").cursor, 2)
+  expect.equal(ui.caret().expect_some("caret").x, 20.0f32)
+  let _ = ui.dispatch(Event.Press(Key.Left(true)))
+  mixed_tick(mut ui)
+  let selection = ui.selection().expect_some("field")
+  expect.equal(selection.cursor, 3)
+  expect.equal(selection.anchor, 2)
+  expect.equal(ui.caret().expect_some("caret").x, 10.0f32)
+  let _ = ui.dispatch(ptr(Pointer.Down, 11, 12))
+  let _ = ui.dispatch(ptr(Pointer.Up, 11, 12))
+  mixed_tick(mut ui)
+  expect.equal(ui.selection().expect_some("field").cursor, 3)
+  expect.equal(ui.caret().expect_some("caret").x, 10.0f32)
+  let _ = ui.dispatch(Event.Press(Key.Right(false)))
+  let _ = ui.dispatch(Event.Press(Key.Right(false)))
+  mixed_tick(mut ui)
+  expect.equal(ui.selection().expect_some("field").cursor, 1)
+  expect.equal(ui.caret().expect_some("caret").x, 30.0f32)
+  let _ = ui.dispatch(Event.Press(Key.Right(false)))
+  mixed_tick(mut ui)
+  expect.equal(ui.selection().expect_some("field").cursor, 4)
+  expect.equal(ui.caret().expect_some("caret").x, 40.0f32)
+}
+
+#[test("composed text, underline, caret pixels and candidate window use a single visual run")]
+fn composition_geometry() -> Unit {
+  var ui = field_surface("AZ", 100)
+  let _ = ui.focus("/field")
+  let _ = ui.edit("AZ", 1, 1)
+  ui.preedit_at("אב", 1)
+  mixed_tick(mut ui)
+  expect.equal(ui.selection().expect_some("field").text, "AZ")
+  expect.equal(ui.caret(), Some(rect(20, 4, 1, 22)))
+  let scene = ui.snapshot(320, 240, Mixed {})
+  expect.equal(scene.items[2].rect, rect(0, 4, 40, 22))
+  expect.equal(scene.items[3].rect, ui.caret().expect_some("visible"))
+  ui.preedit("אב")
+  mixed_tick(mut ui)
+  expect.equal(ui.caret(), Some(rect(10, 4, 1, 22)))
+  let _ = ui.dispatch(Event.Escape)
+  mixed_tick(mut ui)
+  expect.equal(ui.caret(), Some(rect(10, 6, 1, 18)))
+  expect.equal(ui.selection().expect_some("field").text, "AZ")
+}
+
+#[test("temporary composition scrolls a narrow field, cancellation restores the insertion point")]
+fn composition_scroll() -> Unit {
+  var ui = field_surface("", 30)
+  let _ = ui.focus("/field")
+  ui.preedit("123456789")
+  mixed_tick(mut ui)
+  expect.equal(ui.caret(), Some(rect(29, 6, 1, 18)))
+  ui.preedit_at("123456789", 0)
+  mixed_tick(mut ui)
+  expect.equal(ui.caret(), Some(rect(0, 6, 1, 18)))
+  ui.preedit("")
+  mixed_tick(mut ui)
+  expect.equal(ui.selection().expect_some("field").text, "")
+}
+
+#[test("accessible slider writes clamp once and respect disabled states and modal scope")]
+fn accessible_slider() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  var cx = mixer(0.5f32)
+  ui.build(cx)
+  tick(mut ui, 0)
+  expect.equal(ui.set_slider("/mixer/volume", 1.2f32).messages, [Msg.Set(1.0f32)])
+  expect.equal(ui.set_slider("/mixer/volume", 1.0f32).messages.is_empty(), true)
+  expect.equal(ui.set_slider("/mixer/name", 1.0f32).consumed, false)
+  cx.modal("popup", base().fill())
+  cx.slider("locked", 0.0f32, level, base().disabled(true))
+  cx.end()
+  ui.build(cx)
+  tick(mut ui, 1)
+  expect.equal(ui.set_slider("/mixer/volume", 0.0f32).consumed, false)
+  expect.equal(ui.set_slider("/popup/locked", 1.0f32).consumed, false)
+}
+
+fn reveal(visible: Bool) -> View[Msg] {
+  var cx: View[Msg] = View.new()
+  let size = if visible {
+    1.0f32
+  } else {
+    0.0f32
+  }
+  let pos = if visible {
+    0
+  } else {
+    -500
+  }
+  let motion = Motion.linear(100).delay(20)
+  cx.button("scale", "Scale", Msg.Toggle, base().height(40).scale(size).transition(Property.Scale, motion))
+  cx.button(
+    "move",
+    "Move",
+    Msg.Toggle,
+    base().height(40).translate(pos, 0).transition(Property.TranslateX, motion)
+  )
+  cx.button(
+    "alpha",
+    "Alpha",
+    Msg.Toggle,
+    base().height(40).opacity(size).transition(Property.Opacity, motion)
+  )
+  return cx
+}
+
+#[
+  test("zero scale, zero opacity and offscreen positions can animate back without an external event"),
+]
+fn wake_hidden_geometry() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(reveal(false))
+  tick(mut ui, 0)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  expect.equal(ui.semantics().is_empty(), true)
+  ui.build(reveal(true))
+  tick(mut ui, 10)
+  expect.equal(ui.demand(), FrameDemand.At(30.0))
+  tick(mut ui, 30)
+  expect.equal(ui.demand(), FrameDemand.NextFrame)
+  tick(mut ui, 80)
+  expect.equal(ui.semantics().len(), 3)
+  expect.equal(at(ui, "/move").bounds.x, -250.0f32)
+  expect.equal(at(ui, "/scale").bounds.w, 160.0f32)
+  expect.equal(at(ui, "/alpha").style.opacity, 0.5f32)
+  tick(mut ui, 130)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  ui.build(reveal(false))
+  tick(mut ui, 140)
+  tick(mut ui, 260)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  expect.equal(ui.semantics().is_empty(), true)
+  expect.equal(ui.hit(10.0f32, 95.0f32), "")
+}
+
+#[
+  test("a clipped finite timeline still wakes for completion, infinite repeats stop without completion"),
+]
+fn hidden_completions() -> Unit {
+  var cx: View[Msg] = View.new()
+  cx.meter("hidden", 0.0f32, base().height(32).translate(0, 400))
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(cx)
+  tick(mut ui, 0)
+  let loop = Timeline.once().to(Property.Level, 1.0f32, 100).hold(100)
+  let _ = ui.play("/hidden", loop.repeat(2), Some(Msg.Notify(1)))
+  tick(mut ui, 10)
+  expect.equal(ui.demand(), FrameDemand.At(400.0))
+  tick(mut ui, 400)
+  expect.equal(ui.drain(), [Msg.Notify(1)])
+  tick(mut ui, 401)
+  expect.equal(ui.drain().is_empty(), true)
+  let _ = ui.play("/hidden", loop.repeat(0), Some(Msg.Notify(2)))
+  tick(mut ui, 500)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  ui.reduce_motion(true)
+  tick(mut ui, 600)
+  expect.equal(ui.drain().is_empty(), true)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+}
+
+fn fading() -> View[Msg] {
+  var cx: View[Msg] = View.new()
+  cx.column("panel", base().height(80).width(120).exit_fade(200).surface(Theme.dark().panel))
+  cx.button("action", "Action", Msg.Toggle, base().height(40).exit_fade(500))
+  cx.end()
+  return cx
+}
+
+#[test("an exiting subtree paints one bounded group, releases input and cancels completion")]
+fn fading_snapshot() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(fading())
+  tick(mut ui, 0)
+  let _ = ui.dispatch(ptr(Pointer.Down, 10, 20))
+  let _ = ui.play("/panel/action", Timeline.once().hold(100), Some(Msg.Toggle))
+  ui.build(View[Msg].new())
+  tick(mut ui, 50)
+  expect.equal(ui.captured(), "")
+  expect.equal(ui.hit(10.0f32, 20.0f32), "")
+  expect.equal(ui.activate("/panel/action").consumed, false)
+  expect.equal(ui.dispatch(ptr(Pointer.Up, 10, 20)).messages.is_empty(), true)
+  expect.equal(ui.semantics().is_empty(), true)
+  tick(mut ui, 150)
+  expect.equal(ui.demand(), FrameDemand.NextFrame)
+  let scene = ui.snapshot(320, 240, Fake {})
+  expect.equal(scene.balanced(), true)
+  expect.equal(scene.items.len(), 5)
+  expect.equal(scene.items[0].kind, Kind.BeginLayer)
+  expect.equal(scene.items[0].opacity, 0.5f32)
+  expect.equal(scene.items[1].kind, Kind.Box)
+  expect.equal(scene.items[^1].kind, Kind.EndLayer)
+  expect.equal(ui.drain().is_empty(), true)
+  tick(mut ui, 250)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  expect.equal(ui.snapshot(320, 240, Fake {}).items.is_empty(), true)
+}
+
+#[test("remount cancels a pending exit, reduced motion discards retained content")]
+fn fade_cancel() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  ui.build(fading())
+  tick(mut ui, 0)
+  let before = ui.generation("/panel")
+  ui.build(View[Msg].new())
+  tick(mut ui, 1)
+  ui.build(fading())
+  tick(mut ui, 2)
+  expect.equal(ui.generation("/panel")>before, true)
+  expect.equal(ui.snapshot(320, 240, Fake {}).items.len(), 3)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  ui.build(View[Msg].new())
+  tick(mut ui, 3)
+  ui.reduce_motion(true)
+  tick(mut ui, 4)
+  expect.equal(ui.snapshot(320, 240, Fake {}).items.is_empty(), true)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+}
+
+#[test("a timeline ending at zero scale releases its channel to the current implicit target")]
+fn release_geometry() -> Unit {
+  var ui: Surface[Msg] = Surface.new()
+  var cx: View[Msg] = View.new()
+  cx.button("a", "A", Msg.Toggle, base().width(80).height(40).transition(Property.Scale, Motion.linear(100)))
+  ui.build(cx)
+  tick(mut ui, 0)
+  let _ = ui.play("/a", Timeline.once().to(Property.Scale, 0.0f32, 100), Some(Msg.Notify(1)))
+  tick(mut ui, 100)
+  expect.equal(ui.drain(), [Msg.Notify(1)])
+  expect.equal(ui.demand(), FrameDemand.NextFrame)
+  expect.equal(ui.semantics().is_empty(), true)
+  tick(mut ui, 101)
+  expect.equal(ui.demand(), FrameDemand.NextFrame)
+  tick(mut ui, 151)
+  expect.equal(at(ui, "/a").bounds.w, 40.0f32)
+  tick(mut ui, 201)
+  expect.equal(ui.demand(), FrameDemand.Idle)
+  expect.equal(ui.drain().is_empty(), true)
+}

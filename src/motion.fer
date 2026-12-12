@@ -188,6 +188,10 @@ impl Timeline {
     result.cycles = count.max(0)
     return result
   }
+  /// An indefinitely repeating timeline has no completion event.
+  pub fn looping(self) -> Bool {
+    return self.cycles==0 && self.duration>0.0
+  }
   pub fn finished(self, elapsed: f64) -> Bool {
     return self.duration <= 0.0 || (self.cycles>0 && elapsed>=self.duration * self.cycles.to_f64())
   }
